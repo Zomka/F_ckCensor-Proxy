@@ -1,11 +1,8 @@
-"""Подготовка файлов базы для мобильного плеера Яндекс Музыки.
+"""Подготовка файлов базы для плеера Яндекс Музыки на iOS.
 
-Плеер получает в file-info кодек и битрейт и, судя по отчётам /plays, падает
-на стадии prepare, если файл не совпадает с заявленным или начинается с
-большого тега ID3 (до 200 КБ с обложкой). Поэтому:
-  * MP3: срезаем ID3v2 и мусор до первого MPEG-кадра, ID3v1 в конце;
-  * MP4 с AAC: отдаём как aac-mp4;
-  * FLAC, OGG и прочее: перекодируем ffmpeg в MP3 320 кбит/с.
+Плеер падает на стадии prepare, если файл не совпадает с кодеком из file-info
+или начинается с большого тега ID3. MP3 очищается от тегов, AAC в MP4 отдаётся как есть,
+остальное перекодируется в MP3 320 кбит/с.
 """
 import io
 import json
@@ -54,7 +51,7 @@ def strip_mp3(b):
     if b[:3] == b"ID3":
         size = (b[6] & 0x7F) << 21 | (b[7] & 0x7F) << 14 | (b[8] & 0x7F) << 7 | (b[9] & 0x7F)
         start = 10 + size + (10 if b[5] & 0x10 else 0)  # футер ID3v2.4
-    # первый кадр, за которым сразу идут ещё два: так не примем обрывок обложки за кадр
+    # Нужен кадр, за которым идут ещё два, иначе байты обложки можно принять за заголовок.
     i, limit = start, min(len(b), start + 1024 * 1024)
     while i < limit:
         n = frame_len(b, i)
@@ -92,7 +89,7 @@ def to_mp3(data, ffmpeg):
                        input=data, capture_output=True, timeout=180)
     if p.returncode != 0 or not p.stdout:
         raise RuntimeError(p.stderr.decode("utf-8", "replace")[:300])
-    return strip_mp3(p.stdout)  # ffmpeg пишет Xing-кадр, он остаётся; тег ID3: срезаем
+    return strip_mp3(p.stdout)  # ffmpeg добавляет тег ID3; Xing-кадр с длительностью остаётся
 
 
 def prepare(raw, ffmpeg):

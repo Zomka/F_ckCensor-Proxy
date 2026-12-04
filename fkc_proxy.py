@@ -49,8 +49,7 @@ FILEINFO_RE = re.compile(r"file-info|download-info", re.I)
 REPORT_RE = re.compile(r"^/plays$|^/rotor/sessions?/[^/]+/?feedbacks|/rotor/sessions/feedbacks")
 CACHE_DIR = HERE / "cache"
 
-# PAC-файл для режима «Прокси: Авто» на телефоне: через прокси идут только эти хосты,
-# остальной трафик телефона идёт напрямую. Если компьютер недоступен, клиент может уйти в DIRECT.
+# Хосты, которые PAC-файл отправляет через прокси; остальное телефон шлёт напрямую.
 PAC_PATH = "/proxy.pac"
 CERT_PATH = "/cert"
 PAC_HOSTS = (
@@ -69,7 +68,6 @@ def pac_script(ip, port):
             f"}}\n")
 
 
-# ---------- база ----------
 
 def httpsify(url):
     return url if "://" in url else "https://" + url
@@ -123,7 +121,7 @@ def load_list():
             raw = r.read()
         CACHE.write_bytes(raw)
         return json.loads(raw)
-    except Exception as e:  # сеть недоступна: берём прошлый снимок
+    except Exception as e:
         ctx.log.warn(f"[fkc] база не загрузилась ({e}), беру {CACHE.name}")
         return json.loads(CACHE.read_text(encoding="utf-8"))
 
@@ -150,7 +148,7 @@ BLOCK_CACHE = HERE / "template_block.json"
 
 
 def load_block_template():
-    """Элемент album_item нового блока альбомов исполнителя: шаблон для удалённых альбомов."""
+    """Шаблон album_item для удалённых альбомов в блоке альбомов исполнителя."""
     try:
         req = urllib.request.Request("https://api.music.yandex.net/artists/218095/blocks/artist-albums",
                                      headers={"User-Agent": UA})
@@ -164,7 +162,6 @@ def load_block_template():
         return json.loads(BLOCK_CACHE.read_text(encoding="utf-8"))["items"][0]
 
 
-# ---------- вспомогательное ----------
 
 norm_id = fkc_meta.norm_id  # понимает и "id:album", и объекты {"id": ...}
 
@@ -181,7 +178,6 @@ class FkcProxy:
         self.formats = {}
         self.n = 0
 
-    # --- жизненный цикл ---
     def load(self, loader):
         CACHE_DIR.mkdir(exist_ok=True)
         if DEBUG:
@@ -196,6 +192,28 @@ class FkcProxy:
         self.public_tracks = {}
         self.artist_cache = {}
         ctx.log.info(f"[fkc] в базе {len(self.repl)} аудиозамен, {len(self.meta.albums)} альбомов")
+        self.print_phone_hint()
+
+    @staticmethod
+    def print_phone_hint():
+        if ctx.options.listen_host in ("127.0.0.1", "localhost", "::1"):
+            return
+        import ipaddress
+        import socket
+        try:
+            ips = {a[4][0] for a in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
+        except OSError:
+            return
+        # адреса домашней сети; 192.168.x.x первыми, туннели VPN обычно в 172.16.0.0/12
+        rank = {"192.168.": 0, "10.": 1}
+        home = sorted((ip for ip in ips if ipaddress.ip_address(ip).is_private and not ip.startswith("127.")),
+                      key=lambda ip: next((v for k, v in rank.items() if ip.startswith(k)), 2))
+        port = ctx.options.listen_port or 8080
+        for ip in home[:3]:
+            ctx.log.info(f"[fkc] Для iPhone: сертификат http://{ip}:{port}/cert , "
+                         f"прокси «Авто» http://{ip}:{port}/proxy.pac")
+        if len(home) > 1:
+            ctx.log.info("[fkc] Адресов несколько: берите тот, что из вашей домашней сети (обычно 192.168.x.x)")
 
     def log(self, rec):
         if not DEBUG:
@@ -212,7 +230,6 @@ class FkcProxy:
         (BODY_DIR / name).write_text(
             f"{flow.request.method} {flow.request.pretty_url}\n\n{text}", encoding="utf-8")
 
-    # --- видно ли телефон и доверяет ли он сертификату ---
     def http_connect(self, flow: http.HTTPFlow):
         if not DEBUG:
             return
@@ -225,7 +242,6 @@ class FkcProxy:
         ctx.log.warn(f"[fkc] !!! КЛИЕНТ ОТВЕРГ СЕРТИФИКАТ для {sni}: {err}  ← pinning или CA не доверен")
         self.log({"event": "tls_failed_client", "client": data.context.client.peername[0], "sni": sni, "error": str(err)})
 
-    # --- запросы ---
     async def request(self, flow: http.HTTPFlow):
         if DEBUG:
             self.log({"event": "request", "client": flow.client_conn.peername[0], "method": flow.request.method,
@@ -296,14 +312,13 @@ class FkcProxy:
                 return
             self.ensure_fetch(tid)
             flow.metadata["fkc_track"] = tid
-            flow.request.url = real  # тот же хост, другой путь
+            flow.request.url = real
             ctx.log.info(f"[fkc] >>> MP3 {tid} с GitHub потоком (Range: {rng or '-'})")
 
     @staticmethod
     def local_path(flow):
-        """Путь прямого запроса к самому прокси (не через него), иначе None.
-        iOS 26 скачивает PAC по https://, даже если в настройках указан http://,
-        поэтому принимаются обе схемы."""
+        """Путь прямого запроса к самому прокси, иначе None.
+        Схема любая: iOS 26 скачивает PAC по https://, даже если указан http://."""
         local = flow.client_conn.sockname
         if local and flow.request.port == local[1] and flow.request.host in (local[0], "localhost", "127.0.0.1"):
             return flow.request.path.split("?")[0]
@@ -316,7 +331,6 @@ class FkcProxy:
             flow.response.stream = True  # отдаём телефону по мере загрузки
             flow.response.headers["Content-Type"] = "audio/mpeg"
 
-    # --- кэш MP3 ---
     def cache_path(self, tid):
         return CACHE_DIR / f"{tid}.audio"
 
@@ -375,7 +389,6 @@ class FkcProxy:
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
         return http.Response.make(206, data[start:end + 1], headers)
 
-    # --- ответы ---
     async def response(self, flow: http.HTTPFlow):
         host = flow.request.host
         tid = flow.metadata.get("fkc_track")
@@ -402,11 +415,11 @@ class FkcProxy:
             body = None
         m = ARTIST_PATH.match(path)
         art = m.group(1) if m and self.artist_known(m.group(1)) else None
-        # блок альбомов пустого исполнителя Яндекс отдаёт как 404 без JSON: его соберём сами
+        # Блок альбомов пустого исполнителя приходит как 404 без JSON, его собираем сами.
         if body is None and not (art and path.endswith("/blocks/artist-albums")):
             return
 
-        notes = []  # что изменили: для лога
+        notes = []
         synthesized = False
         params = self.params_of(flow)
 
@@ -508,7 +521,6 @@ class FkcProxy:
             ctx.log.info(f"[fkc] *** {path}: {'; '.join(notes)}")
             self.log({"event": "patched", "path": path, "notes": notes})
 
-    # --- исполнители и поиск ---
     def artist_known(self, aid):
         if aid not in self.artist_cache:
             self.artist_cache[aid] = bool(self.meta.artist_albums.get(aid) or self.meta.artist_track_ids(aid))
@@ -558,7 +570,6 @@ class FkcProxy:
         res["results"][0:0] = items
         return [f"{i['type']}:{norm_id(i[i['type']])}" for i in items]
 
-    # --- разбор запроса ---
     @staticmethod
     def params_of(flow):
         params = {k: flow.request.query.get_all(k)[-1] for k in flow.request.query.keys()}
@@ -576,7 +587,6 @@ class FkcProxy:
                 return [norm_id(x) for x in params[n].split(",") if x.strip()]
         return []
 
-    # --- данные треков ---
     def fetch_public_track(self, tid):
         req = urllib.request.Request(f"https://api.music.yandex.net/tracks/{tid}",
                                      headers={"User-Agent": UA})
@@ -595,7 +605,6 @@ class FkcProxy:
         dto = self.public_tracks[tid]
         return json.loads(json.dumps(dto)) if dto else None
 
-    # --- file-info ---
     async def handle_file_info(self, path, params, body):
         """Возвращает (body, изменённые треки, собран ли ответ целиком)."""
         m = re.search(r"/tracks/([\d:]+)/download-info", path)
@@ -614,8 +623,7 @@ class FkcProxy:
         wanted = set(self.find_tracks(body)) | {t for t in requested if t in self.repl}
         tasks = [t for t in (self.ensure_fetch(tid) for tid in wanted) if t]
         if tasks:
-            # ждём подготовленный файл: от него зависят кодек, битрейт и размер в ответе.
-            # MP3: обычно <1 с, перекодирование FLAC/OGG: несколько секунд
+            # Кодек, битрейт и размер берутся из готового файла; FLAC и OGG перекодируются несколько секунд.
             await asyncio.wait([asyncio.shield(t) for t in tasks], timeout=12)
         for tid in wanted:
             if self.cached(tid):
@@ -625,7 +633,7 @@ class FkcProxy:
         missing = [t for t in requested if t in self.repl and t not in changed]
         if not missing:
             return body, changed, False
-        # Яндекс не знает трек (удалён или создан в базе): ответ собираем сами
+        # Яндекс не знает трек (удалён или есть только в базе), ответ собираем сами.
         infos = [self.file_info_entry(t) for t in missing]
         if path.endswith("/batch"):
             if not isinstance(body, dict) or not isinstance(body.get("fileInfos"), list):

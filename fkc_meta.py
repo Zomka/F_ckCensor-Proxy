@@ -1,10 +1,7 @@
-"""Метаданные базы F_ckCensor для прокси: подмена объектов API Яндекс Музыки.
+"""Метаданные базы F_ckCensor: правка и сборка объектов API Яндекс Музыки.
 
-Логика повторяет фрагменты оригинального renderer (src/original/renderer.js):
-isTrackDto/isAlbumDto, applyTrack, albumSpoof/reviveAlbum, customTrackDto.
-Альбомы и треки, которых нет у Яндекса, собираются по шаблону настоящего ответа
-API (set_template): мобильный клиент строго проверяет поля и их типы.
-Чистые функции без mitmproxy, чтобы их можно было проверить отдельно.
+Повторяет applyTrack, reviveAlbum и customTrackDto из src/original/renderer.js.
+Удалённые альбомы и треки собираются по шаблону настоящего ответа: клиент iOS строго проверяет типы полей.
 """
 import copy
 import re
@@ -18,7 +15,7 @@ CUSTOM_LIMIT = 1000000
 ALBUM_PATH = re.compile(r"^/albums/(\d+)(/with-tracks)?/?$")
 ARTIST_PATH = re.compile(r"^/artists/(\d+)(/|$)")
 TRACKS_PATH = re.compile(r"^/tracks(?:/([\d:]+))?/?$")
-# ответы со списками альбомов исполнителя (в /artists/{id}/tracks альбомы: внутри треков, туда нельзя)
+# Списки альбомов исполнителя; в /artists/{id}/tracks альбомы вложены в треки, туда не вставляем.
 ARTIST_ALBUM_LISTS = re.compile(r"^/artists/\d+/(direct-albums|safe-direct-albums|brief-info|blocks/artist-albums)/?$")
 
 
@@ -54,7 +51,7 @@ def fkc_mp3_url(tid):
 
 
 def fkc_cover_uri(aid):
-    # без схемы и с %%: как coverUri Яндекса; клиент подставит размер, прокси его проигнорирует
+    # Формат coverUri Яндекса: без схемы, с %% вместо размера; прокси размер игнорирует.
     return f"{FKC_HOST}/__fkc/cover/{aid}/%%"
 
 
@@ -97,7 +94,6 @@ class Meta:
         tpl.pop("volumes", None)
         self.tpl_album = tpl
 
-    # ---------- альбомы ----------
     def album_has_meta(self, aid):
         return bool((self.albums.get(str(aid)) or {}).get("title"))
 
@@ -190,7 +186,6 @@ class Meta:
             data["releaseDate"] = f"{year}-01-01T12:00:00.000Z"
         return item
 
-    # ---------- треки ----------
     def custom_track_dto(self, tid):
         tid = str(tid)
         t = without_meta(self.tracks.get(tid) or {})
@@ -231,7 +226,7 @@ class Meta:
         if s or has_audio:
             if s.get("coverUri") and not s.get("ogImage"):
                 s["ogImage"] = s["coverUri"]
-            if "artists" in s:  # исполнители из базы: в форме объектов ответа
+            if "artists" in s:
                 s["artists"] = self.artists_of(s["artists"], t.get("artists"))
             t.update(s)
         if has_audio:
@@ -241,7 +236,7 @@ class Meta:
                 t["disclaimers"] = [d for d in t["disclaimers"] if RKN_DISCLAIMER not in str(d)]
             if isinstance(t.get("title"), str):
                 t["title"] = marked(t["title"])
-        # удалённый трек без альбома: альбом из базы, если трек в нём есть
+        # У удалённого трека нет альбома; берём его из базы, если трек туда входит.
         if not t.get("albums") and tid in self.track_albums:
             aid = self.track_albums[tid]
             if self.album_has_meta(aid):
@@ -298,7 +293,6 @@ class Meta:
             self.unmarked(x, has_audio, out, depth + 1)
         return out
 
-    # ---------- профиль исполнителя, которого у Яндекса почти не осталось ----------
     def artist_track_ids(self, artist_id):
         """Популярные треки исполнителя из базы, иначе все его треки из базы."""
         aid = str(artist_id)
@@ -332,7 +326,7 @@ class Meta:
                 return
             if isinstance(v, dict):
                 blocks = v.get("blocks")
-                # вкладка «артист» внутри TABS; у самого skeleton тоже id "artists": его пропускаем
+                # Нужна вкладка «артист» внутри TABS; у самого skeleton тоже id "artists".
                 if isinstance(blocks, list) and v.get("id") == "artists" and depth > 0:
                     types = {b.get("type") for b in blocks if isinstance(b, dict)}
                     if "ARTIST_ALBUMS" not in types and self.artist_albums.get(aid):
@@ -355,7 +349,6 @@ class Meta:
                      key=lambda a: str(self.albums[a].get("releaseDate") or ""), reverse=True)
         return {"items": [self.album_item(a, tpl_item) for a in ids]}
 
-    # ---------- поиск ----------
     @staticmethod
     def norm_text(x):
         return re.sub(r"[^0-9a-zа-я]+", " ", str(x or "").lower().replace("ё", "е")).strip()
@@ -378,7 +371,7 @@ class Meta:
             if q in title:
                 return True
             for n in (self.norm_text(x.get("name")) for x in al.get("artists") or []):
-                # «face»: все альбомы исполнителя; «кровосток река крови»: исполнитель + название
+                # «face» находит все альбомы исполнителя, «кровосток река крови» ищет исполнителя и название.
                 if n and (q == n or (q.startswith(n + " ") and q[len(n) + 1:] in title)):
                     return True
             return False
@@ -389,9 +382,7 @@ class Meta:
                   and q in self.norm_text(tr["title"])]
         return found_artists, albums[:8], tracks[:5]
 
-    # ---------- вставка альбомов в профиль исполнителя ----------
     def insert_artist_albums(self, body, artist_id):
-        """Добавляет альбомы исполнителя из базы в списки альбомов ответа."""
         ours = self.artist_albums.get(str(artist_id)) or []
         inserted = []
         if not ours:
@@ -416,7 +407,7 @@ class Meta:
                         isinstance(a, dict) and is_album_dto(a) and not is_track_dto(a) for a in x):
                     present = {norm_id(a) for a in x}
                     for aid in ours:
-                        if aid not in present:  # пустой список (исполнитель удалён): по общему шаблону
+                        if aid not in present:  # у удалённого исполнителя список пустой, шаблон общий
                             item = self.album_brief(aid, tpl=x[0] if x else None)
                             x.insert(place(x, item), item)
                             inserted.append(aid)

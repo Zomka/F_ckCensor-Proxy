@@ -49,6 +49,25 @@ FILEINFO_RE = re.compile(r"file-info|download-info", re.I)
 REPORT_RE = re.compile(r"^/plays$|^/rotor/sessions?/[^/]+/?feedbacks|/rotor/sessions/feedbacks")
 CACHE_DIR = HERE / "cache"
 
+# PAC-файл для режима «Прокси: Авто» на телефоне: через прокси идут только эти хосты,
+# остальной трафик телефона идёт напрямую. Если компьютер недоступен, клиент может уйти в DIRECT.
+PAC_PATH = "/proxy.pac"
+CERT_PATH = "/cert"
+PAC_HOSTS = (
+    "api.music.yandex.net",       # каталог, поиск, file-info: здесь меняются ответы
+    FKC_HOST,                     # аудио и обложки из базы раздаёт сам прокси
+    "mitm.it",                    # проверка в Safari, что прокси работает
+)
+
+
+def pac_script(ip, port):
+    hosts = " ||\n      ".join(f'host == "{h}"' for h in PAC_HOSTS)
+    return (f"function FindProxyForURL(url, host) {{\n"
+            f"  if ({hosts})\n"
+            f'    return "PROXY {ip}:{port}; DIRECT";\n'
+            f'  return "DIRECT";\n'
+            f"}}\n")
+
 
 # ---------- база ----------
 
@@ -204,10 +223,30 @@ class FkcProxy:
         sni = data.context.client.sni
         err = data.conn.error
         ctx.log.warn(f"[fkc] !!! КЛИЕНТ ОТВЕРГ СЕРТИФИКАТ для {sni}: {err}  ← pinning или CA не доверен")
-        self.log({"event": "tls_failed_client", "sni": sni, "error": str(err)})
+        self.log({"event": "tls_failed_client", "client": data.context.client.peername[0], "sni": sni, "error": str(err)})
 
     # --- запросы ---
     async def request(self, flow: http.HTTPFlow):
+        if DEBUG:
+            self.log({"event": "request", "client": flow.client_conn.peername[0], "method": flow.request.method,
+                      "url": flow.request.pretty_url[:120], "local": list(flow.client_conn.sockname[:2])})
+        local = self.local_path(flow)
+        if local == PAC_PATH:
+            self.log({"event": "pac", "client": flow.client_conn.peername[0], "scheme": flow.request.scheme})
+            flow.response = http.Response.make(200, pac_script(*flow.client_conn.sockname[:2]).encode(),
+                                               {"Content-Type": "application/x-ns-proxy-autoconfig",
+                                                "Cache-Control": "no-cache"})
+            return
+        if local == CERT_PATH:  # сертификат для телефона без mitm.it
+            cert = Path(ctx.options.confdir).expanduser() / "mitmproxy-ca-cert.pem"
+            flow.response = http.Response.make(200, cert.read_bytes(), {
+                "Content-Type": "application/x-x509-ca-cert",
+                "Content-Disposition": 'attachment; filename="mitmproxy-ca-cert.pem"'})
+            return
+        if local is not None:  # прочие запросы к самому прокси не пересылаем по кругу
+            flow.response = http.Response.make(404, b"F_ckCensor proxy: /proxy.pac, /cert\n",
+                                               {"Content-Type": "text/plain; charset=utf-8"})
+            return
         if flow.request.host != FKC_HOST or not flow.request.path.startswith(("/__fkc/", "/get-mp3/")):
             return
         path = flow.request.path.split("?")[0]
@@ -259,6 +298,16 @@ class FkcProxy:
             flow.metadata["fkc_track"] = tid
             flow.request.url = real  # тот же хост, другой путь
             ctx.log.info(f"[fkc] >>> MP3 {tid} с GitHub потоком (Range: {rng or '-'})")
+
+    @staticmethod
+    def local_path(flow):
+        """Путь прямого запроса к самому прокси (не через него), иначе None.
+        iOS 26 скачивает PAC по https://, даже если в настройках указан http://,
+        поэтому принимаются обе схемы."""
+        local = flow.client_conn.sockname
+        if local and flow.request.port == local[1] and flow.request.host in (local[0], "localhost", "127.0.0.1"):
+            return flow.request.path.split("?")[0]
+        return None
 
     def responseheaders(self, flow: http.HTTPFlow):
         if flow.metadata.get("fkc_cover"):

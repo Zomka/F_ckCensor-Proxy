@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>F_ckCensor Proxy</title>
+<!--fonts-->
+<style>
+/* Цвета и элементы из окна оригинального F_ckCensor (assets/ui/index.html, MIT). */
+:root{--bg:#fff;--panel:#f4f4f4;--line:#e6e6e6;--hover:#e6e6e6;--text:#000;--muted:#6b6b6b;--faint:#8a8a8a;
+  --on:#1fb05a;--off:#b5b5b5;--warn:#e0a100;--knob-off:#cfcfcf;--knob:#fff;--knob-on:#fff;--accent:#000;--on-accent:#fff;
+  --accent-hover:#333;--seg-on:#fff;--seg-on-text:#000;--shadow:rgba(0,0,0,.12);--act-light:#e6e6e6;--act-light-hover:#dadada;
+  --ease:cubic-bezier(.2,.8,.2,1);--tb:40px;color-scheme:light}
+:root[data-theme="dark"]{--bg:#121212;--panel:#1d1d1d;--line:#2c2c2c;--hover:#2a2a2a;--text:#f2f2f2;--muted:#9a9a9a;--faint:#7a7a7a;
+  --off:#5a5a5a;--knob-off:#3a3a3a;--knob:#cfcfcf;--knob-on:#121212;--accent:#f2f2f2;--on-accent:#000;--accent-hover:#d6d6d6;
+  --seg-on:#2e2e2e;--seg-on-text:#f2f2f2;--shadow:rgba(0,0,0,.5);--act-light:#2a2a2a;--act-light-hover:#333;color-scheme:dark}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--text);font-family:'IBM Plex Mono',Consolas,monospace;-webkit-font-smoothing:antialiased;user-select:none;cursor:default;overflow:hidden}
+button,input{font:inherit;color:inherit;border:0;background:none;padding:0}
+button{cursor:pointer}
+button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.titlebar{height:var(--tb);display:flex;background:var(--panel);border-bottom:1px solid var(--line);position:relative}
+.tb-drag{flex:1;display:flex;align-items:center;gap:12px;padding-left:17px}
+.tb-logo{width:22px;height:22px;border-radius:6px;background:var(--accent);color:var(--on-accent);display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;letter-spacing:-.5px}
+.tb-title{font-size:13px;font-weight:600}
+.tb-btn{width:46px;display:flex;align-items:center;justify-content:center}
+.tb-btn:hover{background:var(--hover)}
+.tb-btn.close:hover{background:#e81123;color:#fff}
+.tb-btn svg{width:10px;height:10px;fill:none;stroke:currentColor;stroke-width:1}
+.tb-edge{position:absolute;left:0;right:0;top:0;height:4px;cursor:n-resize}
+.app{height:calc(100% - var(--tb));display:flex}
+.side{width:56px;background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;align-items:center;padding:10px 0 14px;gap:6px;flex-shrink:0}
+.nav{width:40px;height:40px;border-radius:10px;display:flex;align-items:center;justify-content:center;transition:background-color .15s,color .15s,transform .12s}
+.nav:hover{background:var(--hover)}
+.nav.on{background:var(--accent);color:var(--on-accent)}
+.nav:active,.btn:active,.act:active{transform:scale(.96)}
+.nav i{font-style:normal;font-size:16px}
+.nav svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.grow{flex:1}
+.ver{font-size:10px;color:var(--muted)}
+.main{flex:1;min-width:0;overflow:auto;scrollbar-gutter:stable;padding:30px 44px}
+.page{display:none;flex-direction:column;gap:20px;max-width:640px;margin:0 auto}
+.page.on{display:flex}
+.page.on>*{animation:rise .42s var(--ease) both}
+.page.on>:nth-child(2){animation-delay:.04s}
+.page.on>:nth-child(3){animation-delay:.08s}
+.page.on>:nth-child(n+4){animation-delay:.12s}
+@keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+@keyframes pulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--on) 50%,transparent)}70%,100%{box-shadow:0 0 0 7px transparent}}
+.hero{display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center}
+.hero .t{font-size:40px;font-weight:700;letter-spacing:-2px;line-height:1}
+.hero .s{font-size:13px;color:var(--muted);text-wrap:pretty}
+.status{display:flex;align-items:center;gap:10px;padding:8px 8px 8px 16px;border-radius:12px;background:var(--panel);box-shadow:0 0 0 1px var(--line) inset}
+.dot{width:10px;height:10px;border-radius:50%;flex-shrink:0;background:var(--off)}
+.dot.on{background:var(--on);animation:pulse 2.2s ease-out infinite}
+.dot.starting{background:var(--warn)}
+.txt{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.ttl{font-size:14px;font-weight:600}
+.pth{font-size:11px;color:var(--muted)}
+.act{padding:12px 22px;border-radius:9px;font-size:13px;font-weight:600;background:var(--accent);color:var(--on-accent);transition:background-color .15s,transform .12s}
+.act:hover{background:var(--accent-hover)}
+.act.light{background:var(--act-light);color:var(--text)}
+.act.light:hover{background:var(--act-light-hover)}
+.notice{display:flex;align-items:center;gap:12px;padding:10px 14px;border-radius:10px;font-size:12px;background:var(--panel)}
+.notice.err{background:var(--accent);color:var(--on-accent)}
+.notice span{flex:1;overflow-wrap:anywhere;user-select:text}
+.notice button{font-weight:700;text-decoration:underline}
+.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.stat{padding:12px 14px;border-radius:12px;background:var(--panel);display:flex;flex-direction:column;gap:4px}
+.stat b{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums}
+.stat span,.hint{font-size:11px;color:var(--muted)}
+.hint{text-align:center;text-wrap:pretty}
+.btn{padding:10px 16px;border-radius:9px;font-size:12px;font-weight:600;background:var(--panel);transition:background-color .15s,transform .12s}
+.btn:hover{background:var(--hover)}
+.btn.dark{background:var(--accent);color:var(--on-accent)}
+.btn.dark:hover{background:var(--accent-hover)}
+.btns{display:flex;gap:8px;flex-wrap:wrap}
+.h1{font-size:24px;font-weight:700;letter-spacing:-1px}
+.sub{font-size:12px;color:var(--muted);margin-top:4px;line-height:1.5}
+.label{font-size:12px;font-weight:500;color:var(--muted)}
+.group{display:flex;flex-direction:column;gap:8px}
+.box{border-radius:12px;background:var(--panel)}
+.seg{display:flex;gap:6px;padding:4px;border-radius:10px;background:var(--panel);flex-wrap:wrap}
+.seg button{flex:1;padding:8px 10px;border-radius:7px;font-size:12px;font-weight:500;color:var(--muted)}
+.seg button.on{background:var(--seg-on);color:var(--seg-on-text);box-shadow:0 1px 2px var(--shadow)}
+.opt{width:100%;display:flex;align-items:center;gap:14px;padding:13px 16px;text-align:left}
+.opt+.opt{border-top:1px solid var(--line)}
+.opt b{font-size:13px;font-weight:600}
+.opt span.d{font-size:11px;color:var(--muted)}
+.sw{width:38px;height:22px;border-radius:11px;padding:3px;flex-shrink:0;display:block;background:var(--knob-off);transition:background .15s}
+.sw::after{content:"";display:block;width:16px;height:16px;border-radius:50%;background:var(--knob);box-shadow:0 1px 2px var(--shadow);transition:transform .25s var(--ease)}
+.opt.on .sw{background:var(--accent)}
+.opt.on .sw::after{background:var(--knob-on);transform:translateX(16px)}
+.port{width:90px;padding:8px 10px;border-radius:9px;background:var(--bg);font-size:12px;text-align:center}
+.step{display:flex;gap:14px;padding:16px;border-radius:12px;box-shadow:0 0 0 1px var(--line) inset}
+.step .n{width:26px;height:26px;border-radius:8px;background:var(--accent);color:var(--on-accent);display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;flex-shrink:0}
+.step .body{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px;font-size:12px;line-height:1.55}
+.step .body b{font-size:13px}
+.url{padding:8px 10px;border-radius:8px;background:var(--panel);user-select:text;overflow-wrap:anywhere;font-weight:600}
+.qr{width:112px;height:112px;flex-shrink:0;border-radius:8px;overflow:hidden;background:#fff;align-self:center}
+.qr svg{width:100%;height:100%;display:block}
+.text{font-size:13px;line-height:1.65}
+.no-anim *,.no-anim *::after{animation:none!important;transition:none!important}
+@media (prefers-reduced-motion:reduce){*,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<header class="titlebar" id="titlebar">
+  <div class="tb-drag" id="drag"><div class="tb-logo">fk</div><div class="tb-title">f_ckcensor proxy</div></div>
+  <button class="tb-btn" data-cmd="minimize" title="свернуть" aria-label="свернуть"><svg viewBox="0 0 10 10"><path d="M0 5.5h10"/></svg></button>
+  <button class="tb-btn" data-cmd="maximize" title="развернуть" aria-label="развернуть"><svg viewBox="0 0 10 10"><rect x=".5" y=".5" width="9" height="9"/></svg></button>
+  <button class="tb-btn close" data-cmd="close" title="закрыть" aria-label="закрыть"><svg viewBox="0 0 10 10"><path d="M0 0l10 10M10 0L0 10"/></svg></button>
+  <div class="tb-edge" id="edge"></div>
+</header>
+<div class="app">
+  <nav class="side">
+    <button class="nav on" data-tab="home" title="главная" aria-label="главная"><i>●</i></button>
+    <button class="nav" data-tab="phone" title="настроить iphone" aria-label="настроить iphone"><svg viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M11 18h2"/></svg></button>
+    <button class="nav" data-tab="settings" title="настройки" aria-label="настройки"><svg viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.5"/><circle cx="8" cy="17" r="2.5"/></svg></button>
+    <button class="nav" data-tab="about" title="инфо" aria-label="инфо"><i>i</i></button>
+    <div class="grow"></div>
+    <div class="ver" id="ver"></div>
+  </nav>
+  <main class="main">
+    <section class="page on" id="home">
+      <div class="hero">
+        <div class="t">fuckcensor</div>
+        <div class="s">оригинальные версии треков в яндекс музыке на iphone</div>
+      </div>
+      <div class="status">
+        <div class="dot" id="dot"></div>
+        <div class="txt"><div class="ttl" id="st-title"></div><div class="pth" id="st-sub"></div></div>
+        <button class="act" id="st-btn" data-cmd="toggle"></button>
+      </div>
+      <div class="notice err" id="err" hidden><span id="err-text" role="alert"></span><button data-cmd="dismissError" aria-label="закрыть">✕</button></div>
+      <div class="notice" id="fw" hidden><span>windows может не пускать телефон к компьютеру. разрешите доступ из домашней сети.</span><button data-cmd="firewall">разрешить</button></div>
+      <div class="notice" id="cert" hidden><span>телефон не доверяет сертификату. включите mitmproxy в «доверие сертификатам».</span><button data-go="phone">как это сделать</button></div>
+      <div class="stats">
+        <div class="stat"><b id="s-tracks">0</b><span>треков в базе</span></div>
+        <div class="stat"><b id="s-played">0</b><span>заменено за сеанс</span></div>
+        <div class="stat"><b id="s-devices">0</b><span>устройств подключалось</span></div>
+      </div>
+      <div class="btns" style="justify-content:center"><button class="btn dark" data-go="phone">настроить iphone</button><button class="btn" data-original>оригинал на github</button></div>
+      <div class="hint">окно можно закрыть: программа продолжит работать в трее</div>
+    </section>
+
+    <section class="page" id="phone">
+      <div><div class="h1">настроить iphone</div><div class="sub">делается один раз. телефон и компьютер должны быть в одной сети wi-fi, vpn на телефоне выключен.</div></div>
+      <div class="notice" id="p-off" hidden><span>сначала включите прокси, без него адреса не откроются.</span><button data-cmd="toggle">включить</button></div>
+      <div class="notice" id="p-nonet" hidden><span>компьютер не подключён к локальной сети.</span></div>
+      <div class="group" id="ips-group" hidden><div class="label">адресов несколько: выберите тот, что из домашней сети</div><div class="seg" id="ips"></div></div>
+      <div class="step"><div class="n">1</div><div class="body"><b>скачайте сертификат</b>наведите камеру iphone на код или откройте адрес в safari и разрешите загрузку.<div class="url" id="u-cert"></div></div><div class="qr" id="q-cert"></div></div>
+      <div class="step"><div class="n">2</div><div class="body"><b>установите и включите его</b>настройки → основные → vpn и управление устройством → mitmproxy → установить.<br>затем настройки → основные → об этом устройстве → доверие сертификатам → включите mitmproxy.</div></div>
+      <div class="step"><div class="n">3</div><div class="body"><b>включите прокси в wi-fi</b>настройки → wi-fi → (i) у своей сети → прокси → авто. в поле url впишите адрес:<div class="url" id="u-pac"></div></div><div class="qr" id="q-pac"></div></div>
+      <div class="step"><div class="n">4</div><div class="body"><b>перезапустите музыку</b>выключите и включите wi-fi, очистите кэш в настройках яндекс музыки, закройте приложение и откройте снова.</div></div>
+      <div class="hint">чтобы вернуть всё как было, выключите прокси в wi-fi и удалите профиль mitmproxy</div>
+    </section>
+
+    <section class="page" id="settings">
+      <div><div class="h1">настройки</div><div class="sub">изменения применяются сразу</div></div>
+      <div class="group"><div class="label">тема</div><div class="seg" id="theme">
+        <button data-theme-value="system">как в системе</button><button data-theme-value="light">светлая</button><button data-theme-value="dark">тёмная</button></div></div>
+      <div class="group"><div class="label">поведение</div><div class="box" id="opts"></div></div>
+      <div class="group"><div class="label">прокси</div><div class="box"><label class="opt"><span class="txt"><b>порт</b><span class="d">меняйте, только если 8080 занят. адреса для телефона тоже изменятся</span></span><input class="port" id="port" type="number" min="1024" max="65535"></label></div></div>
+    </section>
+
+    <section class="page" id="about">
+      <div><div class="h1">о программе</div><div class="sub" id="about-sub"></div></div>
+      <div class="text">программа запускает на компьютере прокси, который подменяет зацензуренные версии треков на оригинальные из базы fckcensordata. приложение яндекс музыки на телефоне не меняется.</div>
+      <div class="text">сертификат mitmproxy позволяет этому компьютеру расшифровывать запросы телефона к яндексу. остальной трафик не расшифровывается. ключ сертификата никому не передавайте.</div>
+      <div class="btns"><button class="btn dark" data-open="/blob/main/GUIDE.md">руководство</button><button class="btn" data-open="">исходный код</button><button class="btn" data-original>оригинал f_ckcensor</button><button class="btn" data-open="/issues">сообщить о проблеме</button></div>
+    </section>
+  </main>
+</div>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const send = (cmd, arg) => window.ipc && window.ipc.postMessage(JSON.stringify({ cmd, arg }));
+const dark = matchMedia('(prefers-color-scheme: dark)');
+const OPTS = [
+  ['autostart', 'запуск вместе с windows', 'стартует свёрнутым в трей'],
+  ['startProxy', 'включать прокси при запуске', 'телефон сможет подключиться сразу после включения компьютера'],
+  ['hideToTray', 'сворачивать в трей', 'крестик прячет окно, а не закрывает программу'],
+  ['animations', 'анимации', 'плавные переходы между вкладками'],
+];
+let S = null;
+let ip = '';
+
+function go(tab) {
+  document.querySelectorAll('.page').forEach((p) => p.classList.toggle('on', p.id === tab));
+  document.querySelectorAll('.nav').forEach((n) => n.classList.toggle('on', n.dataset.tab === tab));
+  document.querySelector('.main').scrollTop = 0;
+}
+
+function setting(key) { return key === 'autostart' ? S.autostart : S.settings[key]; }
+
+function theme() {
+  const t = S ? S.settings.theme : 'system';
+  document.documentElement.dataset.theme = t === 'system' ? (dark.matches ? 'dark' : 'light') : t;
+}
+
+function renderAddress() {
+  const list = S.addresses;
+  const a = list.find((x) => x.ip === ip) || list[0];
+  $('p-nonet').hidden = !!a;
+  $('ips-group').hidden = list.length < 2;
+  $('ips').replaceChildren(...list.map((x) => {
+    const b = document.createElement('button');
+    b.textContent = x.ip;
+    b.className = x === a ? 'on' : '';
+    b.onclick = () => { ip = x.ip; renderAddress(); };
+    return b;
+  }));
+  for (const kind of ['cert', 'pac']) {
+    $('u-' + kind).textContent = a ? a[kind] : '';
+    // SVG строит сама программа из адреса, чужих данных в нём нет.
+    $('q-' + kind).innerHTML = a ? a[kind + 'Qr'] : '';
+  }
+}
+
+window.fkcPush = (state) => {
+  S = state;
+  theme();
+  document.documentElement.classList.toggle('no-anim', !S.settings.animations);
+  const on = S.status !== 'off';
+  $('dot').className = 'dot ' + S.status;
+  $('st-title').textContent = { off: 'прокси выключен', starting: 'запускается', on: 'цензура отключена' }[S.status];
+  $('st-sub').textContent = { off: 'нажмите «включить»', starting: 'загружаем базу замен', on: 'порт ' + S.settings.port + ', альбомов в базе: ' + S.albums }[S.status];
+  $('st-btn').textContent = on ? 'выключить' : 'включить';
+  $('st-btn').classList.toggle('light', on);
+  $('err').hidden = !S.error;
+  $('err-text').textContent = S.error;
+  $('fw').hidden = !on || S.firewall;
+  $('cert').hidden = !S.certRejected;
+  $('p-off').hidden = on;
+  $('s-tracks').textContent = S.tracks.toLocaleString('ru');
+  $('s-played').textContent = S.played;
+  $('s-devices').textContent = S.devices;
+  renderAddress();
+  for (const b of $('opts').children) {
+    const value = setting(b.dataset.key);
+    b.classList.toggle('on', value);
+    b.setAttribute('aria-checked', value);
+  }
+  document.querySelectorAll('[data-theme-value]').forEach((b) => b.classList.toggle('on', b.dataset.themeValue === S.settings.theme));
+  if (document.activeElement !== $('port')) $('port').value = S.settings.port;
+  $('ver').textContent = S.version;
+  $('about-sub').textContent = 'f_ckcensor proxy ' + S.version;
+};
+
+for (const [key, title, hint] of OPTS) {
+  const b = document.createElement('button');
+  b.className = 'opt';
+  b.dataset.key = key;
+  b.setAttribute('role', 'switch');
+  b.innerHTML = `<span class="txt"><b>${title}</b><span class="d">${hint}</span></span><span class="sw"></span>`;
+  b.onclick = () => S && send('setting', { key, value: !setting(key) });
+  $('opts').append(b);
+}
+
+document.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-cmd],[data-tab],[data-go],[data-open],[data-theme-value],[data-original]');
+  if (!el) return;
+  const d = el.dataset;
+  if (d.original !== undefined) send('original');
+  else if (d.cmd) send(d.cmd);
+  else if (d.tab || d.go) go(d.tab || d.go);
+  else if (d.open !== undefined) send('open', d.open);
+  else send('setting', { key: 'theme', value: d.themeValue });
+});
+$('port').addEventListener('change', () => send('setting', { key: 'port', value: Number($('port').value) }));
+$('drag').addEventListener('mousedown', (e) => { if (e.button === 0) send(e.detail === 2 ? 'maximize' : 'drag'); });
+$('edge').addEventListener('mousedown', () => send('resizeTop'));
+dark.addEventListener('change', theme);
+document.addEventListener('contextmenu', (e) => e.preventDefault());
+theme();
+document.fonts.ready.then(() => send('ready'));
+</script>
+</body>
+</html>

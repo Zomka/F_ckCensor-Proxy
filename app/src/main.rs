@@ -1,0 +1,402 @@
+//! F_ckCensor Proxy для Windows: окно и значок в трее для запуска прокси.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod engine;
+mod sys;
+
+use std::process::Child;
+
+use base64::Engine as _;
+use serde_json::{json, Value};
+use tao::dpi::LogicalSize;
+use tao::event::{Event, StartCause, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows};
+use tao::window::{Icon, ResizeDirection, Window, WindowBuilder};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use wry::{WebContext, WebView, WebViewBuilder};
+
+const REPO: &str = "https://github.com/Zomka/F_ckCensor-Proxy";
+const ORIGINAL: &str = "https://github.com/S4YN3X/F_ckCensor";
+
+enum Msg {
+    Ipc(String),
+    Engine(engine::Line),
+    Menu(String),
+    ShowWindow,
+}
+
+struct Settings {
+    port: u16,
+    start_proxy: bool,
+    hide_to_tray: bool,
+    animations: bool,
+    theme: String,
+}
+
+impl Settings {
+    fn load() -> Self {
+        let v: Value = std::fs::read(engine::home().join("settings.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Value::Null);
+        let flag = |k: &str| v[k].as_bool().unwrap_or(true);
+        Settings {
+            port: v["port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p >= 1024).unwrap_or(8080),
+            start_proxy: flag("startProxy"),
+            hide_to_tray: flag("hideToTray"),
+            animations: flag("animations"),
+            theme: v["theme"].as_str().unwrap_or("system").to_string(),
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({"port": self.port, "startProxy": self.start_proxy, "hideToTray": self.hide_to_tray,
+               "animations": self.animations, "theme": self.theme})
+    }
+
+    fn save(&self) {
+        let _ = std::fs::create_dir_all(engine::home());
+        let _ = std::fs::write(engine::home().join("settings.json"), self.json().to_string());
+    }
+}
+
+struct App {
+    settings: Settings,
+    child: Option<Child>,
+    run: u64,
+    stats: engine::Stats,
+    error: String,
+    firewall: bool,
+    proxy: EventLoopProxy<Msg>,
+}
+
+impl App {
+    fn start(&mut self) {
+        self.stop();
+        self.error.clear();
+        self.stats = engine::Stats::default();
+        self.run += 1;
+        let proxy = self.proxy.clone();
+        let started = engine::unpack().and_then(|()| {
+            // Правило добавляется до запуска, иначе Windows покажет свой запрос и может заблокировать движок.
+            self.firewall = sys::firewall_ready(&engine::exe_path());
+            if !self.firewall {
+                sys::add_firewall_rule(&engine::exe_path());
+            }
+            engine::start(self.settings.port, self.run, move |line| {
+                let _ = proxy.send_event(Msg::Engine(line));
+            })
+        });
+        match started {
+            Ok(child) => self.child = Some(child),
+            Err(e) => self.error = e,
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn status(&self) -> &'static str {
+        match (&self.child, self.stats.tracks) {
+            (None, _) => "off",
+            (Some(_), 0) => "starting",
+            _ => "on",
+        }
+    }
+
+    fn state(&self) -> Value {
+        let port = self.settings.port;
+        let addresses: Vec<Value> = sys::lan_addresses()
+            .iter()
+            .take(3)
+            .map(|ip| {
+                let cert = format!("http://{ip}:{port}/cert");
+                let pac = format!("http://{ip}:{port}/proxy.pac");
+                json!({"ip": ip.to_string(), "cert": cert, "pac": pac, "certQr": qr(&cert), "pacQr": qr(&pac)})
+            })
+            .collect();
+        json!({
+            "status": self.status(),
+            "error": self.error,
+            "firewall": self.firewall,
+            "tracks": self.stats.tracks,
+            "albums": self.stats.albums,
+            "played": self.stats.played.len(),
+            "devices": self.stats.devices.len(),
+            "certRejected": self.stats.cert_rejected,
+            "addresses": addresses,
+            "autostart": sys::autostart_enabled(),
+            "settings": self.settings.json(),
+            "version": env!("CARGO_PKG_VERSION"),
+        })
+    }
+}
+
+fn qr(text: &str) -> String {
+    qrcode::QrCode::new(text)
+        .map(|code| code.render::<qrcode::render::svg::Color>().min_dimensions(160, 160).build())
+        .unwrap_or_default()
+}
+
+/// Страница окна; шрифт встроен data-адресами, чтобы окно не ходило в сеть.
+fn page() -> String {
+    macro_rules! font {
+        ($file:literal) => {
+            ($file, include_bytes!(concat!("../ui/fonts/", $file)).as_slice())
+        };
+    }
+    let mut css = include_str!("../ui/fonts/fonts.css").to_string();
+    for (name, bytes) in [
+        font!("plexmono-400-cyrillic.woff2"),
+        font!("plexmono-400-latin.woff2"),
+        font!("plexmono-500-cyrillic.woff2"),
+        font!("plexmono-500-latin.woff2"),
+        font!("plexmono-600-cyrillic.woff2"),
+        font!("plexmono-600-latin.woff2"),
+        font!("plexmono-700-cyrillic.woff2"),
+        font!("plexmono-700-latin.woff2"),
+    ] {
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        css = css.replace(name, &format!("data:font/woff2;base64,{data}"));
+    }
+    include_str!("../ui/index.html").replace("<!--fonts-->", &format!("<style>{css}</style>"))
+}
+
+fn push(webview: &WebView, app: &App) {
+    let _ = webview.evaluate_script(&format!("window.fkcPush && window.fkcPush({})", app.state()));
+}
+
+fn show(window: &Window) {
+    window.set_visible(true);
+    window.set_minimized(false);
+    window.set_focus();
+}
+
+/// Команда из окна. Возвращает true, если программу нужно закрыть.
+fn handle(app: &mut App, window: &Window, body: &str) -> bool {
+    let msg: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let arg = &msg["arg"];
+    match msg["cmd"].as_str().unwrap_or_default() {
+        "toggle" => {
+            if app.child.is_some() {
+                app.stop();
+            } else {
+                app.start();
+            }
+        }
+        "firewall" => {
+            sys::add_firewall_rule(&engine::exe_path());
+        }
+        "recheck" => app.firewall = sys::firewall_ready(&engine::exe_path()),
+        "setting" => {
+            let value = &arg["value"];
+            let on = value.as_bool().unwrap_or(false);
+            match arg["key"].as_str().unwrap_or_default() {
+                "autostart" => {
+                    if let Err(e) = sys::set_autostart(on) {
+                        app.error = format!("автозапуск не изменился: {e}");
+                    }
+                }
+                "startProxy" => app.settings.start_proxy = on,
+                "hideToTray" => app.settings.hide_to_tray = on,
+                "animations" => app.settings.animations = on,
+                "theme" => app.settings.theme = value.as_str().unwrap_or("system").to_string(),
+                "port" => {
+                    if let Some(port) = value.as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p >= 1024) {
+                        if port != app.settings.port {
+                            app.settings.port = port;
+                            if app.child.is_some() {
+                                app.start();
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            app.settings.save();
+        }
+        "open" => {
+            if let Some(path) = arg.as_str().filter(|p| p.is_empty() || p.starts_with('/')) {
+                sys::open(&format!("{REPO}{path}"));
+            }
+        }
+        "original" => sys::open(ORIGINAL),
+        "dismissError" => app.error.clear(),
+        "drag" => {
+            let _ = window.drag_window();
+        }
+        "resizeTop" => {
+            let _ = window.drag_resize_window(ResizeDirection::North);
+        }
+        "minimize" => window.set_minimized(true),
+        "maximize" => window.set_maximized(!window.is_maximized()),
+        "close" => {
+            if app.settings.hide_to_tray {
+                window.set_visible(false);
+            } else {
+                return true;
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+fn tray(proxy: &EventLoopProxy<Msg>) -> (TrayIcon, MenuItem) {
+    let menu = Menu::new();
+    let toggle = MenuItem::with_id("toggle", "включить прокси", true, None);
+    let _ = menu.append_items(&[
+        &toggle,
+        &MenuItem::with_id("open", "открыть окно", true, None),
+        &PredefinedMenuItem::separator(),
+        &MenuItem::with_id("quit", "выход", true, None),
+    ]);
+    let icon = tray_icon::Icon::from_resource(1, Some((32, 32))).expect("значок");
+    let tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_icon(icon)
+        .with_tooltip(sys::TITLE)
+        .build()
+        .expect("значок в трее");
+    let menu_proxy = proxy.clone();
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
+        let _ = menu_proxy.send_event(Msg::Menu(e.id.0));
+    })));
+    let click_proxy = proxy.clone();
+    TrayIconEvent::set_event_handler(Some(move |e| {
+        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+            let _ = click_proxy.send_event(Msg::ShowWindow);
+        }
+    }));
+    (tray, toggle)
+}
+
+fn main() {
+    if !sys::single_instance() {
+        return;
+    }
+    let hidden = std::env::args().any(|a| a == "--tray");
+    let event_loop = EventLoopBuilder::<Msg>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let window = WindowBuilder::new()
+        .with_title(sys::TITLE)
+        .with_inner_size(LogicalSize::new(900.0, 640.0))
+        .with_min_inner_size(LogicalSize::new(720.0, 560.0))
+        .with_decorations(false)
+        .with_undecorated_shadow(true)
+        .with_window_icon(Icon::from_resource(1, None).ok())
+        .with_visible(false)
+        .build(&event_loop)
+        .expect("окно");
+
+    let mut context = WebContext::new(Some(engine::home().join("webview")));
+    let ipc = proxy.clone();
+    let webview = WebViewBuilder::new_with_web_context(&mut context)
+        .with_html(page())
+        .with_ipc_handler(move |req| {
+            let _ = ipc.send_event(Msg::Ipc(req.into_body()));
+        })
+        .build(&window);
+    let webview = match webview {
+        Ok(w) => w,
+        Err(_) => {
+            // Без WebView2 окно не нарисовать; на Windows 11 среда есть всегда.
+            sys::open("https://go.microsoft.com/fwlink/p/?LinkId=2124703");
+            return;
+        }
+    };
+
+    let mut app = App {
+        settings: Settings::load(),
+        child: None,
+        run: 0,
+        stats: engine::Stats::default(),
+        error: String::new(),
+        firewall: true,
+        proxy: proxy.clone(),
+    };
+    let mut tray_items: Option<(TrayIcon, MenuItem)> = None;
+
+    event_loop.run(move |event, _, flow| {
+        *flow = ControlFlow::Wait;
+        let mut changed = false;
+        let mut quit = false;
+        match event {
+            Event::NewEvents(StartCause::Init) => {
+                tray_items = Some(tray(&proxy));
+                if app.settings.start_proxy {
+                    app.start();
+                }
+                changed = true;
+            }
+            Event::UserEvent(Msg::Ipc(body)) => {
+                if body.contains("\"ready\"") {
+                    if !hidden {
+                        show(&window);
+                    }
+                } else {
+                    quit = handle(&mut app, &window, &body);
+                }
+                changed = true;
+            }
+            Event::UserEvent(Msg::Engine(engine::Line::Output(line))) => {
+                let loading = app.stats.tracks == 0;
+                changed = app.stats.feed(&line);
+                // Пока движок грузил базу, правило брандмауэра успело добавиться.
+                if loading && app.stats.tracks > 0 {
+                    app.firewall = sys::firewall_ready(&engine::exe_path());
+                }
+            }
+            Event::UserEvent(Msg::Engine(engine::Line::Closed(run))) => {
+                // Старый движок после перезапуска тоже присылает Closed, он не в счёт.
+                if run == app.run && app.child.is_some() {
+                    app.stop();
+                    let last = app.stats.tail.iter().rev().find(|l| !l.is_empty()).cloned().unwrap_or_default();
+                    app.error = format!("прокси остановился: {last}");
+                    changed = true;
+                }
+            }
+            Event::UserEvent(Msg::Menu(id)) => {
+                match id.as_str() {
+                    "toggle" => {
+                        quit = handle(&mut app, &window, r#"{"cmd":"toggle"}"#);
+                    }
+                    "open" => show(&window),
+                    "quit" => quit = true,
+                    _ => {}
+                }
+                changed = true;
+            }
+            Event::UserEvent(Msg::ShowWindow) => {
+                show(&window);
+                app.firewall = app.child.is_none() || sys::firewall_ready(&engine::exe_path());
+                changed = true;
+            }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                quit = handle(&mut app, &window, r#"{"cmd":"close"}"#);
+            }
+            _ => {}
+        }
+        if changed {
+            push(&webview, &app);
+            if let Some((tray, toggle)) = &tray_items {
+                let on = app.child.is_some();
+                toggle.set_text(if on { "выключить прокси" } else { "включить прокси" });
+                let _ = tray.set_tooltip(Some(if on { "F_ckCensor Proxy: включён" } else { "F_ckCensor Proxy: выключен" }));
+            }
+        }
+        if quit {
+            app.stop();
+            tray_items = None;
+            *flow = ControlFlow::Exit;
+        }
+    });
+}

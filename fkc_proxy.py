@@ -32,10 +32,11 @@ FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 DEBUG = os.environ.get("FKC_DEBUG") == "1"
 UA = "fkc-proxy"
 LIST_URL = "https://raw.githubusercontent.com/fcensor-data/FkCensorData/main/list_v2.json"
-HERE = Path(__file__).resolve().parent
-LOG_DIR = HERE / "logs"
+# Приложение для Windows задаёт отдельную папку, чтобы кэш переживал обновления.
+DATA = Path(os.environ.get("FKC_DATA_DIR") or Path(__file__).resolve().parent)
+LOG_DIR = DATA / "logs"
 BODY_DIR = LOG_DIR / "bodies"
-CACHE = HERE / "list_v2.json"
+CACHE = DATA / "list_v2.json"
 
 # Адреса, которые прокси обслуживает сам. Хост реальный, чтобы клиент
 # не упёрся в DNS; путь с префиксом /__fkc/ на GitHub не существует.
@@ -47,7 +48,7 @@ COVER_RE = re.compile(r"^/__fkc/cover/(\d+)/")
 YANDEX_RE = re.compile(r"(^|\.)yandex\.(net|ru|com)$")
 FILEINFO_RE = re.compile(r"file-info|download-info", re.I)
 REPORT_RE = re.compile(r"^/plays$|^/rotor/sessions?/[^/]+/?feedbacks|/rotor/sessions/feedbacks")
-CACHE_DIR = HERE / "cache"
+CACHE_DIR = DATA / "cache"
 
 # Хосты, которые PAC-файл отправляет через прокси; остальное телефон шлёт напрямую.
 PAC_PATH = "/proxy.pac"
@@ -127,7 +128,7 @@ def load_list():
 
 
 TEMPLATE_ALBUM = "6554919"  # любой обычный альбом: по нему собираются альбомы и треки из базы
-TEMPLATE_CACHE = HERE / "template_album.json"
+TEMPLATE_CACHE = DATA / "template_album.json"
 
 
 def load_template():
@@ -144,7 +145,7 @@ def load_template():
         return json.loads(TEMPLATE_CACHE.read_text(encoding="utf-8"))["result"]
 
 
-BLOCK_CACHE = HERE / "template_block.json"
+BLOCK_CACHE = DATA / "template_block.json"
 
 
 def load_block_template():
@@ -177,9 +178,10 @@ class FkcProxy:
         self.fetching = {}
         self.formats = {}
         self.n = 0
+        self.phones = set()
 
     def load(self, loader):
-        CACHE_DIR.mkdir(exist_ok=True)
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
         if DEBUG:
             BODY_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -235,6 +237,12 @@ class FkcProxy:
             return
         with open(LOG_DIR / "connect.log", "a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%H:%M:%S')} {flow.client_conn.peername[0]} CONNECT {flow.request.host}:{flow.request.port}\n")
+
+    def client_connected(self, client):
+        ip = client.peername[0]
+        if ip not in self.phones and ip not in ("127.0.0.1", "::1", client.sockname[0]):
+            self.phones.add(ip)
+            ctx.log.info(f"[fkc] подключилось устройство {ip}")
 
     def tls_failed_client(self, data: tls.TlsData):
         sni = data.context.client.sni

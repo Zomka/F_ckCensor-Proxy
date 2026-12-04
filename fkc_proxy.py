@@ -1,0 +1,639 @@
+"""F_ckCensor в режиме прокси: аддон mitmproxy для приложения Яндекс Музыки.
+
+Работает с API, а не с файлами клиента:
+  * в ответах file-info меняет зашифрованный поток на файл из базы F_ckCensor;
+  * собирает ответы для удалённых альбомов, треков и исполнителей;
+  * добавляет их в профиль исполнителя и в поиск;
+  * отмечает треки из базы знаком (*) в названии.
+
+Запуск: run.cmd или run.sh (mitmdump -s fkc_proxy.py ...).
+FKC_DEBUG=1 включает журнал запросов и сохранение тел ответов в logs/.
+В журнал попадают номер аккаунта и история прослушивания, поэтому по умолчанию он выключен.
+"""
+import asyncio
+import json
+import os
+import re
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from urllib.parse import parse_qs
+
+import imageio_ffmpeg
+from mitmproxy import ctx, http, tls
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fkc_audio  # noqa: E402
+import fkc_meta  # noqa: E402
+from fkc_meta import ALBUM_PATH, ARTIST_PATH, TRACKS_PATH, is_custom  # noqa: E402
+
+FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+DEBUG = os.environ.get("FKC_DEBUG") == "1"
+UA = "fkc-proxy"
+LIST_URL = "https://raw.githubusercontent.com/fcensor-data/FkCensorData/main/list_v2.json"
+HERE = Path(__file__).resolve().parent
+LOG_DIR = HERE / "logs"
+BODY_DIR = LOG_DIR / "bodies"
+CACHE = HERE / "list_v2.json"
+
+# Адреса, которые прокси обслуживает сам. Хост реальный, чтобы клиент
+# не упёрся в DNS; путь с префиксом /__fkc/ на GitHub не существует.
+FKC_HOST = "raw.githubusercontent.com"
+FKC_PREFIX = "/__fkc/"
+MP3_RE = re.compile(r"/__fkc/mp3/(\d+)(?:\.\w+)?$")
+DLINFO_RE = re.compile(r"^/__fkc/dlinfo/(\d+)")
+COVER_RE = re.compile(r"^/__fkc/cover/(\d+)/")
+YANDEX_RE = re.compile(r"(^|\.)yandex\.(net|ru|com)$")
+FILEINFO_RE = re.compile(r"file-info|download-info", re.I)
+REPORT_RE = re.compile(r"^/plays$|^/rotor/sessions?/[^/]+/?feedbacks|/rotor/sessions/feedbacks")
+CACHE_DIR = HERE / "cache"
+
+
+# ---------- база ----------
+
+def httpsify(url):
+    return url if "://" in url else "https://" + url
+
+
+def with_v(url, v):
+    if v is None or v == "":
+        return url
+    return url + ("&" if "?" in url else "?") + "v=" + str(v)
+
+
+def build_replacements(data):
+    """Повторяет приоритеты src/original/list.mjs: поздний источник первым,
+    явная запись tracks побеждает trackIds внутри хранилища."""
+    storages = []
+    for src in data.get("sources", []):
+        if isinstance(src.get("tracksStorages"), list):
+            storages = src["tracksStorages"] + storages
+    result = {}
+    for st in storages:
+        tpl = st.get("urlTemplate")
+
+        def from_tpl(raw):
+            if isinstance(raw, int) or (isinstance(raw, str) and "://" not in raw):
+                return tpl.replace("%%", str(raw)) if tpl else None
+            return raw
+
+        for tid, val in (st.get("tracks") or {}).items():
+            if tid in result:
+                continue
+            is_obj = isinstance(val, dict)
+            raw = from_tpl(val.get("url") if is_obj else val)
+            if isinstance(raw, str) and raw:
+                url = with_v(raw, val.get("v")) if is_obj else raw
+                result[tid] = httpsify(url)
+        if not tpl:
+            continue
+        for item in st.get("trackIds") or []:
+            tid = str(item["id"] if isinstance(item, dict) else item)
+            if tid in result:
+                continue
+            v = item.get("v") if isinstance(item, dict) else None
+            result[tid] = httpsify(with_v(tpl.replace("%%", tid), v))
+    return result
+
+
+def load_list():
+    try:
+        req = urllib.request.Request(LIST_URL, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            raw = r.read()
+        CACHE.write_bytes(raw)
+        return json.loads(raw)
+    except Exception as e:  # сеть недоступна: берём прошлый снимок
+        ctx.log.warn(f"[fkc] база не загрузилась ({e}), беру {CACHE.name}")
+        return json.loads(CACHE.read_text(encoding="utf-8"))
+
+
+TEMPLATE_ALBUM = "6554919"  # любой обычный альбом: по нему собираются альбомы и треки из базы
+TEMPLATE_CACHE = HERE / "template_album.json"
+
+
+def load_template():
+    try:
+        req = urllib.request.Request(f"https://api.music.yandex.net/albums/{TEMPLATE_ALBUM}/with-tracks",
+                                     headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw = r.read()
+        result = json.loads(raw)["result"]
+        TEMPLATE_CACHE.write_bytes(raw)
+        return result
+    except Exception as e:
+        ctx.log.warn(f"[fkc] шаблон альбома не загрузился ({e}), беру {TEMPLATE_CACHE.name}")
+        return json.loads(TEMPLATE_CACHE.read_text(encoding="utf-8"))["result"]
+
+
+BLOCK_CACHE = HERE / "template_block.json"
+
+
+def load_block_template():
+    """Элемент album_item нового блока альбомов исполнителя: шаблон для удалённых альбомов."""
+    try:
+        req = urllib.request.Request("https://api.music.yandex.net/artists/218095/blocks/artist-albums",
+                                     headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw = r.read()
+        item = json.loads(raw)["items"][0]
+        BLOCK_CACHE.write_bytes(raw)
+        return item
+    except Exception as e:
+        ctx.log.warn(f"[fkc] шаблон блока не загрузился ({e}), беру {BLOCK_CACHE.name}")
+        return json.loads(BLOCK_CACHE.read_text(encoding="utf-8"))["items"][0]
+
+
+# ---------- вспомогательное ----------
+
+norm_id = fkc_meta.norm_id  # понимает и "id:album", и объекты {"id": ...}
+
+
+def slug(s):
+    return re.sub(r"[^0-9A-Za-z._-]+", "_", s)[:80]
+
+
+class FkcProxy:
+    def __init__(self):
+        self.repl = {}
+        self.sizes = {}
+        self.fetching = {}
+        self.formats = {}
+        self.n = 0
+
+    # --- жизненный цикл ---
+    def load(self, loader):
+        CACHE_DIR.mkdir(exist_ok=True)
+        if DEBUG:
+            BODY_DIR.mkdir(parents=True, exist_ok=True)
+
+    def running(self):
+        data = load_list()
+        self.repl = build_replacements(data)
+        self.meta = fkc_meta.Meta(data)
+        self.meta.set_template(load_template())
+        self.block_tpl = load_block_template()
+        self.public_tracks = {}
+        self.artist_cache = {}
+        ctx.log.info(f"[fkc] в базе {len(self.repl)} аудиозамен, {len(self.meta.albums)} альбомов")
+
+    def log(self, rec):
+        if not DEBUG:
+            return
+        rec["t"] = time.strftime("%H:%M:%S")
+        with open(LOG_DIR / "flows.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def dump(self, flow, tag, text):
+        if not DEBUG:
+            return
+        self.n += 1
+        name = f"{self.n:04d}-{tag}-{slug(flow.request.host + flow.request.path.split('?')[0])}.txt"
+        (BODY_DIR / name).write_text(
+            f"{flow.request.method} {flow.request.pretty_url}\n\n{text}", encoding="utf-8")
+
+    # --- видно ли телефон и доверяет ли он сертификату ---
+    def http_connect(self, flow: http.HTTPFlow):
+        if not DEBUG:
+            return
+        with open(LOG_DIR / "connect.log", "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%H:%M:%S')} {flow.client_conn.peername[0]} CONNECT {flow.request.host}:{flow.request.port}\n")
+
+    def tls_failed_client(self, data: tls.TlsData):
+        sni = data.context.client.sni
+        err = data.conn.error
+        ctx.log.warn(f"[fkc] !!! КЛИЕНТ ОТВЕРГ СЕРТИФИКАТ для {sni}: {err}  ← pinning или CA не доверен")
+        self.log({"event": "tls_failed_client", "sni": sni, "error": str(err)})
+
+    # --- запросы ---
+    async def request(self, flow: http.HTTPFlow):
+        if flow.request.host != FKC_HOST or not flow.request.path.startswith(("/__fkc/", "/get-mp3/")):
+            return
+        path = flow.request.path.split("?")[0]
+
+        m = COVER_RE.search(path)
+        if m:  # обложка альбома из базы; размер из %% не важен
+            cover = (self.meta.albums.get(m.group(1)) or {}).get("coverUri")
+            if not cover:
+                flow.response = http.Response.make(404, b"no cover")
+                return
+            flow.metadata["fkc_cover"] = True
+            flow.request.url = httpsify(cover)
+            return
+
+        m = DLINFO_RE.search(path)
+        if m:  # старый API: XML с host/path, клиент сам соберёт /get-mp3/<md5>/<ts><path>
+            tid = m.group(1)
+            xml = (
+                '<?xml version="1.0" encoding="utf-8"?>\n<download-info>'
+                f"<host>{FKC_HOST}</host><path>/__fkc/mp3/{tid}.mp3</path>"
+                "<ts>0</ts><region>-1</region><s>fkc</s></download-info>"
+            )
+            flow.response = http.Response.make(200, xml, {"Content-Type": "text/xml; charset=utf-8"})
+            ctx.log.info(f"[fkc] отдал download-info XML для {tid}")
+            self.log({"event": "serve_dlinfo", "track": tid})
+            return
+
+        m = MP3_RE.search(path)
+        if m:
+            tid = m.group(1)
+            real = self.repl.get(tid)
+            if not real:
+                flow.response = http.Response.make(404, b"not in base")
+                return
+            rng = flow.request.headers.get("Range", "")
+            task = self.ensure_fetch(tid)
+            if not self.cached(tid) and task:
+                try:  # ждём подготовленный файл: сырой с GitHub плеер может не принять
+                    await asyncio.wait_for(asyncio.shield(task), 30)
+                except Exception:
+                    pass
+            if self.cached(tid):
+                flow.response = self.local_response(tid, rng)
+                self.log({"event": "serve_mp3_local", "track": tid, "range": rng,
+                          "status": flow.response.status_code, "bytes": len(flow.response.raw_content)})
+                ctx.log.info(f"[fkc] <<< MP3 {tid} из кэша: {rng or 'весь'} → HTTP {flow.response.status_code}")
+                return
+            self.ensure_fetch(tid)
+            flow.metadata["fkc_track"] = tid
+            flow.request.url = real  # тот же хост, другой путь
+            ctx.log.info(f"[fkc] >>> MP3 {tid} с GitHub потоком (Range: {rng or '-'})")
+
+    def responseheaders(self, flow: http.HTTPFlow):
+        if flow.metadata.get("fkc_cover"):
+            flow.response.headers["Content-Type"] = "image/jpeg"
+        if flow.metadata.get("fkc_track"):
+            flow.response.stream = True  # отдаём телефону по мере загрузки
+            flow.response.headers["Content-Type"] = "audio/mpeg"
+
+    # --- кэш MP3 ---
+    def cache_path(self, tid):
+        return CACHE_DIR / f"{tid}.audio"
+
+    def cached(self, tid):
+        return self.cache_path(tid).exists()
+
+    def audio_info(self, tid):
+        if tid not in self.formats and self.cached(tid):
+            self.formats[tid] = fkc_audio.load_info(self.cache_path(tid))
+        return self.formats.get(tid)
+
+    def download(self, tid):
+        req = urllib.request.Request(self.repl[tid], headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            raw = r.read()
+        data, info = fkc_audio.prepare(raw, FFMPEG)
+        info["cut"] = len(raw) - len(data)
+        fkc_audio.save(self.cache_path(tid), data, info)
+        self.formats[tid] = info
+        return info
+
+    def ensure_fetch(self, tid):
+        if self.cached(tid) or tid in self.fetching:
+            return self.fetching.get(tid)
+
+        async def run():
+            t0 = time.time()
+            try:
+                info = await asyncio.to_thread(self.download, tid)
+                ctx.log.info(f"[fkc] аудио {tid} в кэше за {time.time() - t0:.1f} с: {info}")
+                self.log({"event": "prepared", "track": tid, **info})
+            except Exception as e:
+                ctx.log.warn(f"[fkc] MP3 {tid} не скачался: {e}")
+            finally:
+                self.fetching.pop(tid, None)
+
+        self.fetching[tid] = asyncio.ensure_future(run())
+        return self.fetching[tid]
+
+    def local_response(self, tid, rng):
+        data = self.cache_path(tid).read_bytes()
+        size = len(data)
+        headers = {"Content-Type": (self.audio_info(tid) or {}).get("mime", "audio/mpeg"),
+                   "Accept-Ranges": "bytes"}
+        m = re.fullmatch(r"bytes=(\d*)-(\d*)", rng.strip()) if rng else None
+        if not m or (m.group(1) == "" and m.group(2) == ""):
+            return http.Response.make(200, data, headers)
+        a, b = m.groups()
+        if a == "":
+            start, end = max(0, size - int(b)), size - 1
+        else:
+            start, end = int(a), (int(b) if b else size - 1)
+        end = min(end, size - 1)
+        if start >= size or start > end:
+            return http.Response.make(416, b"", {**headers, "Content-Range": f"bytes */{size}"})
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        return http.Response.make(206, data[start:end + 1], headers)
+
+    # --- ответы ---
+    async def response(self, flow: http.HTTPFlow):
+        host = flow.request.host
+        tid = flow.metadata.get("fkc_track")
+        if tid:
+            self.log({"event": "serve_mp3_stream", "track": tid, "status": flow.response.status_code})
+            return
+        if not YANDEX_RE.search(host):
+            return
+
+        path = flow.request.path.split("?")[0]
+        ctype = flow.response.headers.get("Content-Type", "")
+        self.log({"method": flow.request.method, "host": host, "path": path,
+                  "status": flow.response.status_code, "ctype": ctype,
+                  "size": len(flow.response.raw_content or b""),
+                  "ua": flow.request.headers.get("User-Agent", "")[:80]})
+
+        if REPORT_RE.search(path):  # отчёты о прослушивании: сколько секунд реально играло
+            self.dump(flow, "report", flow.request.get_text(strict=False) or "")
+            return
+        text = flow.response.get_text(strict=False) or ""
+        try:
+            body = json.loads(text) if "json" in ctype else None
+        except ValueError:
+            body = None
+        m = ARTIST_PATH.match(path)
+        art = m.group(1) if m and self.artist_known(m.group(1)) else None
+        # блок альбомов пустого исполнителя Яндекс отдаёт как 404 без JSON: его соберём сами
+        if body is None and not (art and path.endswith("/blocks/artist-albums")):
+            return
+
+        notes = []  # что изменили: для лога
+        synthesized = False
+        params = self.params_of(flow)
+
+        if path.startswith("/search/instant") and body is not None:
+            self.dump(flow, "search", f"{flow.request.query.get('text', '')}\n{text}")
+            if str(params.get("page", "0")) == "0":
+                added = await self.search_inject(body, params.get("text", ""))
+                if added:
+                    notes.append(f"в поиск добавлено: {added}")
+
+        if FILEINFO_RE.search(path):
+            self.dump(flow, "orig", text)
+            body, changed, synth = await self.handle_file_info(path, params, body)
+            synthesized |= synth
+            if changed:
+                notes.append(f"file-info {changed}")
+
+        m = ALBUM_PATH.match(path)
+        if m and self.meta.album_has_meta(m.group(1)):
+            res = body.get("result") if isinstance(body, dict) else None
+            if not isinstance(res, dict) or res.get("error"):
+                self.dump(flow, "orig", text)
+                if m.group(2):
+                    dtos = {}
+                    for vol in self.meta.albums[m.group(1)].get("volumes") or []:
+                        for x in vol:
+                            dtos[norm_id(x)] = await self.track_dto(norm_id(x))
+                    album = self.meta.album_full(m.group(1), dtos.get)
+                else:
+                    album = self.meta.album_brief(m.group(1))
+                body = {"invocationInfo": (body or {}).get("invocationInfo", {}), "result": album}
+                synthesized = True
+                notes.append(f"альбом {m.group(1)} собран из базы")
+
+        m = TRACKS_PATH.match(path)
+        if m and not FILEINFO_RE.search(path):
+            ids = [norm_id(m.group(1))] if m.group(1) else self.ids_param(params, "track-ids", "trackIds")
+            if any(is_custom(i) for i in ids) and (not isinstance(body, dict) or "error" in body
+                                                   or not isinstance(body.get("result"), list)):
+                result = [await self.track_dto(i) for i in ids]
+                body = {"invocationInfo": (body or {}).get("invocationInfo", {}),
+                        "result": [x for x in result if x]}
+                synthesized = True
+                notes.append(f"треки {ids} собраны из базы")
+
+        if art:
+            self.dump(flow, "artist-orig", text)
+            if "/skeletons/" in path:
+                added = self.meta.ensure_artist_blocks(body, art)
+                if added:
+                    notes.append(f"на страницу {art} добавлены блоки {added}")
+            if path.endswith("/blocks/artist-albums"):
+                if not isinstance(body, dict) or not body.get("items"):
+                    body = self.meta.albums_block(art, self.block_tpl)
+                    synthesized = True
+                    notes.append(f"блок альбомов {art} собран из базы")
+                else:
+                    ins = self.meta.insert_artist_albums(body, art)
+                    if ins:
+                        notes.append(f"в профиль {art} вставлены альбомы {ins}")
+            elif fkc_meta.ARTIST_ALBUM_LISTS.match(path):
+                ins = self.meta.insert_artist_albums(body, art)
+                if ins:
+                    notes.append(f"в профиль {art} вставлены альбомы {ins}")
+            if re.fullmatch(r"/artists/\d+/tracks/?", path) and isinstance(body, dict):
+                res = body.setdefault("result", {})
+                if isinstance(res, dict) and not res.get("tracks"):
+                    dtos = await self.artist_tracks(art)
+                    if dtos:
+                        res["tracks"] = dtos
+                        res["pager"] = {"page": 0, "perPage": len(dtos), "total": len(dtos)}
+                        notes.append(f"треки исполнителя {art} из базы: {len(dtos)}")
+            if path.endswith("/brief-info") and isinstance(body, dict):
+                res = body.get("result") or {}
+                if isinstance(res, dict) and not res.get("popularTracks"):
+                    dtos = (await self.artist_tracks(art))[:10]
+                    if dtos:
+                        res["popularTracks"] = dtos
+                        notes.append(f"популярные треки {art} из базы: {len(dtos)}")
+
+        has_audio = lambda t: t in self.repl  # noqa: E731
+        stats = self.meta.walk(body, has_audio)
+        if stats["tracks"]:
+            notes.append(f"отмечено треков: {stats['tracks']}")
+        if stats["albums"]:
+            notes.append(f"оживлено альбомов: {stats['albums']}")
+        missed = self.meta.unmarked(body, has_audio) if DEBUG else None
+        if missed:  # трек из базы встретился в форме, которую walk не узнал
+            self.log({"event": "unmarked", "path": path, "items": missed[:5]})
+            self.dump(flow, "unmarked", json.dumps(body, ensure_ascii=False))
+
+        if notes or synthesized:
+            flow.response.text = json.dumps(body, ensure_ascii=False)
+            if synthesized:
+                flow.response.status_code = 200
+                flow.response.headers["Content-Type"] = "application/json;charset=utf-8"
+            if FILEINFO_RE.search(path) or synthesized or ARTIST_PATH.match(path):
+                self.dump(flow, "patched", flow.response.text)
+            ctx.log.info(f"[fkc] *** {path}: {'; '.join(notes)}")
+            self.log({"event": "patched", "path": path, "notes": notes})
+
+    # --- исполнители и поиск ---
+    def artist_known(self, aid):
+        if aid not in self.artist_cache:
+            self.artist_cache[aid] = bool(self.meta.artist_albums.get(aid) or self.meta.artist_track_ids(aid))
+        return self.artist_cache[aid]
+
+    async def artist_tracks(self, aid):
+        out = []
+        for tid in self.meta.artist_track_ids(aid):
+            if tid in self.repl:
+                dto = await self.track_dto(tid)
+                if dto:
+                    out.append(dto)
+        return out
+
+    def fetch_public_artist(self, aid):
+        req = urllib.request.Request(f"https://api.music.yandex.net/artists/{aid}/brief-info",
+                                     headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read())["result"]["artist"]
+
+    async def search_inject(self, body, text):
+        res = body.get("result") if isinstance(body, dict) else None
+        if not isinstance(res, dict) or not isinstance(res.get("results"), list):
+            return []
+        artists, albums, tracks = self.meta.search_matches(text)
+        present = {(r.get("type"), norm_id(r.get(r.get("type")))) for r in res["results"] if isinstance(r, dict)}
+        items = []
+        for aid, _name in artists:
+            if ("artist", aid) in present:
+                continue
+            try:
+                a = await asyncio.to_thread(self.fetch_public_artist, aid)
+            except Exception:
+                continue
+            a["available"] = True
+            a["counts"] = {**(a.get("counts") or {}), "tracks": len(self.meta.artist_track_ids(aid)),
+                           "directAlbums": len(self.meta.artist_albums.get(aid) or [])}
+            items.append({"type": "artist", "artist": a})
+        for al in albums:
+            if ("album", al) not in present:
+                items.append({"type": "album", "album": self.meta.album_brief(al)})
+        for t in tracks:
+            if ("track", t) not in present and t in self.repl:
+                dto = await self.track_dto(t)
+                if dto:
+                    items.append({"type": "track", "track": dto})
+        res["results"][0:0] = items
+        return [f"{i['type']}:{norm_id(i[i['type']])}" for i in items]
+
+    # --- разбор запроса ---
+    @staticmethod
+    def params_of(flow):
+        params = {k: flow.request.query.get_all(k)[-1] for k in flow.request.query.keys()}
+        if flow.request.method == "POST":
+            ctype = flow.request.headers.get("Content-Type", "")
+            if "x-www-form-urlencoded" in ctype:
+                for k, v in parse_qs(flow.request.get_text(strict=False) or "").items():
+                    params[k] = v[-1]
+        return params
+
+    @staticmethod
+    def ids_param(params, *names):
+        for n in names:
+            if params.get(n):
+                return [norm_id(x) for x in params[n].split(",") if x.strip()]
+        return []
+
+    # --- данные треков ---
+    def fetch_public_track(self, tid):
+        req = urllib.request.Request(f"https://api.music.yandex.net/tracks/{tid}",
+                                     headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            res = json.loads(r.read()).get("result") or []
+        return res[0] if res else None
+
+    async def track_dto(self, tid):
+        if is_custom(tid):
+            return self.meta.custom_track_dto(tid) if tid in self.repl else None
+        if tid not in self.public_tracks:
+            try:
+                self.public_tracks[tid] = await asyncio.to_thread(self.fetch_public_track, tid)
+            except Exception:
+                self.public_tracks[tid] = None
+        dto = self.public_tracks[tid]
+        return json.loads(json.dumps(dto)) if dto else None
+
+    # --- file-info ---
+    async def handle_file_info(self, path, params, body):
+        """Возвращает (body, изменённые треки, собран ли ответ целиком)."""
+        m = re.search(r"/tracks/([\d:]+)/download-info", path)
+        if m:
+            tid = norm_id(m.group(1))
+            if tid in self.repl:
+                body = {"invocationInfo": (body or {}).get("invocationInfo", {}), "result": [{
+                    "codec": "mp3", "gain": False, "preview": False, "direct": False,
+                    "bitrateInKbps": 320,
+                    "downloadInfoUrl": f"https://{FKC_HOST}{FKC_PREFIX}dlinfo/{tid}",
+                }]}
+                return body, [tid], True
+            return body, [], False
+
+        requested = self.ids_param(params, "trackIds", "trackId", "track-ids")
+        wanted = set(self.find_tracks(body)) | {t for t in requested if t in self.repl}
+        tasks = [t for t in (self.ensure_fetch(tid) for tid in wanted) if t]
+        if tasks:
+            # ждём подготовленный файл: от него зависят кодек, битрейт и размер в ответе.
+            # MP3: обычно <1 с, перекодирование FLAC/OGG: несколько секунд
+            await asyncio.wait([asyncio.shield(t) for t in tasks], timeout=12)
+        for tid in wanted:
+            if self.cached(tid):
+                self.sizes[tid] = self.cache_path(tid).stat().st_size
+
+        changed = self.patch_file_info(body)
+        missing = [t for t in requested if t in self.repl and t not in changed]
+        if not missing:
+            return body, changed, False
+        # Яндекс не знает трек (удалён или создан в базе): ответ собираем сами
+        infos = [self.file_info_entry(t) for t in missing]
+        if path.endswith("/batch"):
+            if not isinstance(body, dict) or not isinstance(body.get("fileInfos"), list):
+                body = {"fileInfos": []}
+            body["fileInfos"].extend(infos)
+        else:
+            body = infos[0]
+        return body, changed + missing, True
+
+    def audio_fields(self, tid):
+        info = self.audio_info(tid) or {"codec": "mp3", "bitrate": 320}
+        ext = "m4a" if info["codec"] == "aac-mp4" else "mp3"
+        url = f"https://{FKC_HOST}{FKC_PREFIX}mp3/{tid}.{ext}"
+        return {"trackId": tid, "realId": tid, "codec": info["codec"], "bitrate": info.get("bitrate") or 320,
+                "transport": "raw", "gain": False, "urls": [url], "url": url}
+
+    def file_info_entry(self, tid):
+        e = {"quality": "nq", **self.audio_fields(tid)}
+        if self.sizes.get(tid):
+            e["size"] = self.sizes[tid]
+        return e
+
+    def find_tracks(self, node):
+        if isinstance(node, dict):
+            tid = norm_id(node.get("trackId") or node.get("realId"))
+            if tid in self.repl and any(k in node for k in ("url", "urls", "transport", "codec")):
+                yield tid
+                return
+            for v in node.values():
+                yield from self.find_tracks(v)
+        elif isinstance(node, list):
+            for v in node:
+                yield from self.find_tracks(v)
+
+    def patch_file_info(self, node, changed=None):
+        """Ищет объекты вида downloadInfo {trackId, url|urls, transport, codec...}."""
+        if changed is None:
+            changed = []
+        if isinstance(node, dict):
+            tid = norm_id(node.get("trackId") or node.get("realId"))
+            if tid in self.repl and any(k in node for k in ("url", "urls", "transport", "codec")):
+                node.pop("key", None)
+                node.update(self.audio_fields(tid))
+                size = self.sizes.get(tid)
+                if size:
+                    node["size"] = size
+                else:
+                    node.pop("size", None)
+                node.setdefault("quality", "nq")
+                changed.append(tid)
+                return changed
+            for v in node.values():
+                self.patch_file_info(v, changed)
+        elif isinstance(node, list):
+            for v in node:
+                self.patch_file_info(v, changed)
+        return changed
+
+
+addons = [FkcProxy()]

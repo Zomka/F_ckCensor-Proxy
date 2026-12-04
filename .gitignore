@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+cache/
+logs/
+list_v2.json
+template_album.json
+template_block.json
+.claude-flow/

@@ -1,0 +1,1 @@
+17 4 * * * fkc find /opt/fkc-proxy/cache -type f -mtime +30 -delete

@@ -1,0 +1,19 @@
+# Прокси F_ckCensor на VPN-сервере: SOCKS5 только на 127.0.0.1, трафик в него направляет xray.
+# Установка: см. раздел «На VPN-сервере с 3x-ui» в README.
+[Unit]
+Description=F_ckCensor proxy for Yandex Music (mitmproxy, SOCKS5 on 127.0.0.1:18080)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=fkc
+WorkingDirectory=/opt/fkc-proxy
+ExecStart=/opt/fkc-proxy/.venv/bin/mitmdump -s fkc_proxy.py --mode socks5 --listen-host 127.0.0.1 --listen-port 18080 --set confdir=/opt/fkc-proxy/mitm-conf --allow-hosts "(^|\.)yandex\.(net|ru|com)(:|$)" --allow-hosts "^raw\.githubusercontent\.com(:|$)" --allow-hosts "^mitm\.it(:|$)" --set flow_detail=0
+Restart=on-failure
+RestartSec=5
+# ограничение, чтобы прокси не вытеснил из памяти сам VPN
+MemoryMax=400M
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

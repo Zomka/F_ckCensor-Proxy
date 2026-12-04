@@ -1,0 +1,18 @@
+{
+  "outbounds": [
+    {
+      "tag": "fkc",
+      "protocol": "socks",
+      "settings": { "servers": [{ "address": "127.0.0.1", "port": 18080 }] }
+    }
+  ],
+  "routing": {
+    "rules": [
+      {
+        "type": "field",
+        "outboundTag": "fkc",
+        "domain": ["full:api.music.yandex.net", "full:raw.githubusercontent.com", "full:mitm.it"]
+      }
+    ]
+  }
+}

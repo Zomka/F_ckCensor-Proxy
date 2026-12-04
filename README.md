@@ -252,4 +252,4 @@ Android не проверялся. Начиная с Android 7 приложен�
 
 ## Лицензия
 
-MIT, как у оригинального проекта. Логика разметки и база взяты из [S4YN3X/F_ckCensor](https://github.com/S4YN3X/F_ckCensor) и [fcensor-data/FkCensorData](https://github.com/fcensor-data/FkCensorData).
+Логика и идеи разметки, базы и UI взяты из [S4YN3X/F_ckCensor](https://github.com/S4YN3X/F_ckCensor) и [fcensor-data/FkCensorData](https://github.com/fcensor-data/FkCensorData).

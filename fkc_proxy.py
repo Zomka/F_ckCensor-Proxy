@@ -42,6 +42,8 @@ CACHE = DATA / "list_v2.json"
 # не упёрся в DNS; путь с префиксом /__fkc/ на GitHub не существует.
 FKC_HOST = "raw.githubusercontent.com"
 FKC_PREFIX = "/__fkc/"
+# CSP веб-страницы и настольного приложения не пускает аудио с GitHub, а *.yandex.net пускает.
+WEB_HOST = "api.music.yandex.net"
 MP3_RE = re.compile(r"/__fkc/mp3/(\d+)(?:\.\w+)?$")
 DLINFO_RE = re.compile(r"^/__fkc/dlinfo/(\d+)")
 COVER_RE = re.compile(r"^/__fkc/cover/(\d+)/")
@@ -53,8 +55,16 @@ CACHE_DIR = DATA / "cache"
 # Хосты, которые PAC-файл отправляет через прокси; остальное телефон шлёт напрямую.
 PAC_PATH = "/proxy.pac"
 CERT_PATH = "/cert"
+# Прямые адреса сертификата: .cer и .p12 для Windows, .pem для iPhone и Linux.
+CERT_FILES = {
+    "/cert": ("pem", "application/x-x509-ca-cert"),
+    "/cert/pem": ("pem", "application/x-x509-ca-cert"),
+    "/cert/cer": ("cer", "application/x-x509-ca-cert"),
+    "/cert/p12": ("p12", "application/x-pkcs12"),
+}
 PAC_HOSTS = (
     "api.music.yandex.net",       # каталог, поиск, file-info: здесь меняются ответы
+    "api.music.yandex.ru",        # то же для веб-версии и приложения на компьютере
     FKC_HOST,                     # аудио и обложки из базы раздаёт сам прокси
     "mitm.it",                    # проверка в Safari, что прокси работает
 )
@@ -171,6 +181,41 @@ def slug(s):
     return re.sub(r"[^0-9A-Za-z._-]+", "_", s)[:80]
 
 
+def ensure_cert_files(confdir):
+    """Досоздаёт .cer и .p12 из .pem: при переносе сертификата на сервер копируют только .pem."""
+    pem = confdir / "mitmproxy-ca-cert.pem"
+    if not pem.exists():
+        return
+    cer, p12 = pem.with_suffix(".cer"), pem.with_suffix(".p12")
+    if not cer.exists():
+        cer.write_bytes(pem.read_bytes())
+    if not p12.exists():
+        from cryptography import x509
+        from cryptography.hazmat.primitives.serialization import NoEncryption, pkcs12
+        cert = x509.load_pem_x509_certificate(pem.read_bytes())
+        p12.write_bytes(pkcs12.serialize_key_and_certificates(b"mitmproxy", None, cert, None, NoEncryption()))
+
+
+def is_web_client(headers):
+    """Chromium (браузер, настольное приложение) шлёт Sec-Fetch-Mode или Origin, приложение iOS нет."""
+    return "Sec-Fetch-Mode" in headers or "Origin" in headers
+
+
+def cors_headers(headers):
+    origin = headers.get("Origin")
+    if not origin:
+        return {}
+    return {"Access-Control-Allow-Origin": origin, "Access-Control-Allow-Credentials": "true"}
+
+
+def to_github(flow, url):
+    """Перенаправляет запрос на файл базы без cookie и токена Яндекса."""
+    keep = {k: flow.request.headers[k] for k in ("User-Agent", "Accept", "Range") if k in flow.request.headers}
+    flow.metadata["fkc_cors"] = cors_headers(flow.request.headers)
+    flow.request.headers = http.Headers([(k.encode(), v.encode()) for k, v in keep.items()])
+    flow.request.url = url
+
+
 class FkcProxy:
     def __init__(self):
         self.repl = {}
@@ -194,6 +239,10 @@ class FkcProxy:
         self.public_tracks = {}
         self.artist_cache = {}
         ctx.log.info(f"[fkc] в базе {len(self.repl)} аудиозамен, {len(self.meta.albums)} альбомов")
+        try:
+            ensure_cert_files(Path(ctx.options.confdir).expanduser())
+        except (OSError, ValueError) as e:
+            ctx.log.warn(f"[fkc] не создались файлы сертификата: {e}")
         self.print_phone_hint()
 
     @staticmethod
@@ -261,19 +310,28 @@ class FkcProxy:
                                                {"Content-Type": "application/x-ns-proxy-autoconfig",
                                                 "Cache-Control": "no-cache"})
             return
-        if local == CERT_PATH:  # сертификат для телефона без mitm.it
-            cert = Path(ctx.options.confdir).expanduser() / "mitmproxy-ca-cert.pem"
+        if local in CERT_FILES:  # сертификат без захода на mitm.it
+            ext, mime = CERT_FILES[local]
+            cert = Path(ctx.options.confdir).expanduser() / f"mitmproxy-ca-cert.{ext}"
             flow.response = http.Response.make(200, cert.read_bytes(), {
-                "Content-Type": "application/x-x509-ca-cert",
-                "Content-Disposition": 'attachment; filename="mitmproxy-ca-cert.pem"'})
+                "Content-Type": mime,
+                "Content-Disposition": f'attachment; filename="{cert.name}"'})
             return
         if local is not None:  # прочие запросы к самому прокси не пересылаем по кругу
-            flow.response = http.Response.make(404, b"F_ckCensor proxy: /proxy.pac, /cert\n",
+            flow.response = http.Response.make(404, b"F_ckCensor proxy: /proxy.pac, /cert, /cert/cer, /cert/p12\n",
                                                {"Content-Type": "text/plain; charset=utf-8"})
             return
-        if flow.request.host != FKC_HOST or not flow.request.path.startswith(("/__fkc/", "/get-mp3/")):
-            return
         path = flow.request.path.split("?")[0]
+        if flow.request.host not in (FKC_HOST, WEB_HOST) or not path.startswith(("/__fkc/", "/get-mp3/")):
+            return
+        if "/__fkc/" not in path:
+            return
+        flow.metadata["fkc_own"] = True
+        cors = cors_headers(flow.request.headers)
+        if flow.request.method == "OPTIONS":
+            flow.response = http.Response.make(204, b"", {**cors, "Access-Control-Allow-Methods": "GET, HEAD",
+                                                          "Access-Control-Allow-Headers": "Range"})
+            return
 
         m = COVER_RE.search(path)
         if m:  # обложка альбома из базы; размер из %% не важен
@@ -282,7 +340,7 @@ class FkcProxy:
                 flow.response = http.Response.make(404, b"no cover")
                 return
             flow.metadata["fkc_cover"] = True
-            flow.request.url = httpsify(cover)
+            to_github(flow, httpsify(cover))
             return
 
         m = DLINFO_RE.search(path)
@@ -290,7 +348,7 @@ class FkcProxy:
             tid = m.group(1)
             xml = (
                 '<?xml version="1.0" encoding="utf-8"?>\n<download-info>'
-                f"<host>{FKC_HOST}</host><path>/__fkc/mp3/{tid}.mp3</path>"
+                f"<host>{flow.request.host}</host><path>/__fkc/mp3/{tid}.mp3</path>"
                 "<ts>0</ts><region>-1</region><s>fkc</s></download-info>"
             )
             flow.response = http.Response.make(200, xml, {"Content-Type": "text/xml; charset=utf-8"})
@@ -314,13 +372,14 @@ class FkcProxy:
                     pass
             if self.cached(tid):
                 flow.response = self.local_response(tid, rng)
+                flow.response.headers.update(cors)
                 self.log({"event": "serve_mp3_local", "track": tid, "range": rng,
                           "status": flow.response.status_code, "bytes": len(flow.response.raw_content)})
                 ctx.log.info(f"[fkc] <<< MP3 {tid} из кэша: {rng or 'весь'} → HTTP {flow.response.status_code}")
                 return
             self.ensure_fetch(tid)
             flow.metadata["fkc_track"] = tid
-            flow.request.url = real
+            to_github(flow, real)
             ctx.log.info(f"[fkc] >>> MP3 {tid} с GitHub потоком (Range: {rng or '-'})")
 
     @staticmethod
@@ -338,6 +397,7 @@ class FkcProxy:
         if flow.metadata.get("fkc_track"):
             flow.response.stream = True  # отдаём телефону по мере загрузки
             flow.response.headers["Content-Type"] = "audio/mpeg"
+        flow.response.headers.update(flow.metadata.get("fkc_cors") or {})
 
     def cache_path(self, tid):
         return CACHE_DIR / f"{tid}.audio"
@@ -403,7 +463,7 @@ class FkcProxy:
         if tid:
             self.log({"event": "serve_mp3_stream", "track": tid, "status": flow.response.status_code})
             return
-        if not YANDEX_RE.search(host):
+        if flow.metadata.get("fkc_own") or not YANDEX_RE.search(host):
             return
 
         path = flow.request.path.split("?")[0]
@@ -521,6 +581,8 @@ class FkcProxy:
 
         if notes or synthesized:
             flow.response.text = json.dumps(body, ensure_ascii=False)
+            if is_web_client(flow.request.headers):
+                flow.response.text = flow.response.text.replace(FKC_HOST + FKC_PREFIX, WEB_HOST + FKC_PREFIX)
             if synthesized:
                 flow.response.status_code = 200
                 flow.response.headers["Content-Type"] = "application/json;charset=utf-8"

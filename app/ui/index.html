@@ -49,6 +49,11 @@ button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline
 @keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
 @keyframes pulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--on) 50%,transparent)}70%,100%{box-shadow:0 0 0 7px transparent}}
 .hero{display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center}
+.spoiler{position:relative;display:inline-block;color:transparent;cursor:pointer;transition:color .35s ease}
+.spoiler canvas{position:absolute;left:-3px;top:0;width:calc(100% + 6px);height:100%;pointer-events:none;transition:opacity .35s ease}
+.spoiler.open{color:inherit;cursor:default}
+.spoiler.open canvas{opacity:0}
+.btn:disabled{opacity:.5;cursor:default}
 .hero .t{font-size:40px;font-weight:700;letter-spacing:-2px;line-height:1}
 .hero .s{font-size:13px;color:var(--muted);text-wrap:pretty}
 .status{display:flex;align-items:center;gap:10px;padding:8px 8px 8px 16px;border-radius:12px;background:var(--panel);box-shadow:0 0 0 1px var(--line) inset}
@@ -125,14 +130,16 @@ button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline
   <main class="main">
     <section class="page on" id="home">
       <div class="hero">
-        <div class="t">fuckcensor</div>
-        <div class="s">оригинальные версии треков в яндекс музыке на iphone</div>
+        <div class="t">f<span class="spoiler">u</span>ckcensor proxy</div>
+        <div class="s">возвращает оригинальные версии треков в яндекс музыке</div>
       </div>
       <div class="status">
         <div class="dot" id="dot"></div>
         <div class="txt"><div class="ttl" id="st-title"></div><div class="pth" id="st-sub"></div></div>
         <button class="act" id="st-btn" data-cmd="toggle"></button>
       </div>
+      <div class="notice" id="ask-update" hidden><span>обновлять программу автоматически? она будет проверять новые версии на github при запуске.</span><button data-auto="1">да</button><button data-auto="0">нет</button></div>
+      <div class="notice" id="new-version" hidden><span id="new-version-text"></span><button data-cmd="installUpdate">обновить</button></div>
       <div class="notice err" id="err" hidden><span id="err-text" role="alert"></span><button data-cmd="dismissError" aria-label="закрыть">✕</button></div>
       <div class="notice" id="fw" hidden><span>windows может не пускать телефон к компьютеру. разрешите доступ из домашней сети.</span><button data-cmd="firewall">разрешить</button></div>
       <div class="notice" id="cert" hidden><span>телефон не доверяет сертификату. включите mitmproxy в «доверие сертификатам».</span><button data-go="phone">как это сделать</button></div>
@@ -141,7 +148,7 @@ button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline
         <div class="stat"><b id="s-played">0</b><span>заменено за сеанс</span></div>
         <div class="stat"><b id="s-devices">0</b><span>устройств подключалось</span></div>
       </div>
-      <div class="btns" style="justify-content:center"><button class="btn dark" data-go="phone">настроить iphone</button><button class="btn" data-original>оригинал на github</button></div>
+      <div class="btns" style="justify-content:center"><button class="btn dark" data-go="phone">настроить iphone</button></div>
       <div class="hint">окно можно закрыть: программа продолжит работать в трее</div>
     </section>
 
@@ -155,6 +162,7 @@ button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline
       <div class="step"><div class="n">3</div><div class="body"><b>включите прокси в wi-fi</b>настройки → wi-fi → (i) у своей сети → прокси → авто. в поле url впишите адрес:<div class="url" id="u-pac"></div></div><div class="qr" id="q-pac"></div></div>
       <div class="step"><div class="n">4</div><div class="body"><b>перезапустите музыку</b>выключите и включите wi-fi, очистите кэш в настройках яндекс музыки, закройте приложение и откройте снова.</div></div>
       <div class="hint">чтобы вернуть всё как было, выключите прокси в wi-fi и удалите профиль mitmproxy</div>
+      <div class="step"><div class="n">pc</div><div class="body"><b>другой компьютер с windows</b>скачайте сертификат и установите его в «доверенные корневые центры сертификации»:<div class="url" id="u-cer"></div>затем параметры → сеть и интернет → прокси → использовать скрипт настройки, адрес:<div class="url" id="u-pac2"></div>в веб-версии играют треки из базы, но удалённые альбомы и исполнители не появляются.</div></div>
     </section>
 
     <section class="page" id="settings">
@@ -166,9 +174,11 @@ button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline
     </section>
 
     <section class="page" id="about">
-      <div><div class="h1">о программе</div><div class="sub" id="about-sub"></div></div>
+      <div><div class="h1">о программе</div><div class="sub">f<span class="spoiler">u</span>ckcensor proxy <span id="about-ver"></span></div></div>
       <div class="text">программа запускает на компьютере прокси, который подменяет зацензуренные версии треков на оригинальные из базы fckcensordata. приложение яндекс музыки на телефоне не меняется.</div>
       <div class="text">сертификат mitmproxy позволяет этому компьютеру расшифровывать запросы телефона к яндексу. остальной трафик не расшифровывается. ключ сертификата никому не передавайте.</div>
+      <div class="text">это разработка сообщества. идея и первичная разработка принадлежат <b>S4YN3X/F_ckCensor</b>: там же поддерживают версию для компьютера и базы треков.</div>
+      <div class="group"><div class="label">обновления</div><div class="btns"><button class="btn" data-cmd="checkUpdate" id="b-check">проверить обновления</button><button class="btn dark" data-cmd="installUpdate" id="b-install" hidden>обновить</button></div><div class="sub" id="upd-note"></div></div>
       <div class="btns"><button class="btn dark" data-open="/blob/main/GUIDE.md">руководство</button><button class="btn" data-open="">исходный код</button><button class="btn" data-original>оригинал f_ckcensor</button><button class="btn" data-open="/issues">сообщить о проблеме</button></div>
     </section>
   </main>
@@ -182,6 +192,7 @@ const OPTS = [
   ['autostart', 'запуск вместе с windows', 'стартует свёрнутым в трей'],
   ['startProxy', 'включать прокси при запуске', 'телефон сможет подключиться сразу после включения компьютера'],
   ['hideToTray', 'сворачивать в трей', 'крестик прячет окно, а не закрывает программу'],
+  ['autoUpdate', 'обновляться автоматически', 'проверять новую версию при запуске, скачивать и перезапускаться'],
   ['animations', 'анимации', 'плавные переходы между вкладками'],
 ];
 let S = null;
@@ -193,7 +204,7 @@ function go(tab) {
   document.querySelector('.main').scrollTop = 0;
 }
 
-function setting(key) { return key === 'autostart' ? S.autostart : S.settings[key]; }
+function setting(key) { return key === 'autostart' ? S.autostart : !!S.settings[key]; }
 
 function theme() {
   const t = S ? S.settings.theme : 'system';
@@ -217,6 +228,8 @@ function renderAddress() {
     // SVG строит сама программа из адреса, чужих данных в нём нет.
     $('q-' + kind).innerHTML = a ? a[kind + 'Qr'] : '';
   }
+  $('u-cer').textContent = a ? a.cert + '/cer' : '';
+  $('u-pac2').textContent = a ? a.pac : '';
 }
 
 window.fkcPush = (state) => {
@@ -238,6 +251,12 @@ window.fkcPush = (state) => {
   $('s-played').textContent = S.played;
   $('s-devices').textContent = S.devices;
   renderAddress();
+  $('ask-update').hidden = S.settings.autoUpdate !== null;
+  $('new-version').hidden = !S.update;
+  $('new-version-text').textContent = S.updateNote;
+  $('upd-note').textContent = S.updateNote;
+  $('b-install').hidden = !S.update;
+  $('b-install').disabled = $('b-check').disabled = S.busy;
   for (const b of $('opts').children) {
     const value = setting(b.dataset.key);
     b.classList.toggle('on', value);
@@ -246,7 +265,7 @@ window.fkcPush = (state) => {
   document.querySelectorAll('[data-theme-value]').forEach((b) => b.classList.toggle('on', b.dataset.themeValue === S.settings.theme));
   if (document.activeElement !== $('port')) $('port').value = S.settings.port;
   $('ver').textContent = S.version;
-  $('about-sub').textContent = 'f_ckcensor proxy ' + S.version;
+  $('about-ver').textContent = S.version;
 };
 
 for (const [key, title, hint] of OPTS) {
@@ -260,10 +279,11 @@ for (const [key, title, hint] of OPTS) {
 }
 
 document.addEventListener('click', (e) => {
-  const el = e.target.closest('[data-cmd],[data-tab],[data-go],[data-open],[data-theme-value],[data-original]');
+  const el = e.target.closest('[data-cmd],[data-tab],[data-go],[data-open],[data-theme-value],[data-original],[data-auto]');
   if (!el) return;
   const d = el.dataset;
   if (d.original !== undefined) send('original');
+  else if (d.auto !== undefined) send('setting', { key: 'autoUpdate', value: d.auto === '1' });
   else if (d.cmd) send(d.cmd);
   else if (d.tab || d.go) go(d.tab || d.go);
   else if (d.open !== undefined) send('open', d.open);
@@ -274,6 +294,65 @@ $('drag').addEventListener('mousedown', (e) => { if (e.button === 0) send(e.deta
 $('edge').addEventListener('mousedown', () => send('resizeTop'));
 dark.addEventListener('change', theme);
 document.addEventListener('contextmenu', (e) => e.preventDefault());
+// Из окна оригинального F_ckCensor (MIT).
+// Спойлер как в Telegram: над буквой — облако точек, которые рождаются, плывут в случайную
+// сторону и гаснут. Цвет точек — цвет текста вокруг, поэтому спойлер подходит к любой теме
+function initSpoilers(root) {
+  (root || document).querySelectorAll('.spoiler:not([data-ready])').forEach((sp) => {
+    sp.dataset.ready = '1';
+    const canvas = document.createElement('canvas');
+    sp.appendChild(canvas);
+    const ctx = canvas.getContext('2d');
+    let w = 0, h = 0, dpr = 1, parts = [], color = '#fff', last = performance.now(), colorAt = 0;
+    const spawn = (p = {}) => Object.assign(p, {
+      x: Math.random() * w, y: Math.random() * h,
+      vx: (Math.random() - 0.5) * 14, vy: (Math.random() - 0.5) * 14,
+      life: 0, speed: 0.35 + Math.random() * 0.9, r: 0.45 + Math.random() * 0.6,
+    });
+    function resize() {
+      const r = canvas.getBoundingClientRect();
+      dpr = window.devicePixelRatio || 1;
+      w = r.width; h = r.height;
+      canvas.width = Math.max(1, Math.round(w * dpr));
+      canvas.height = Math.max(1, Math.round(h * dpr));
+      // плотность как в Telegram: точки почти сплошь закрывают букву
+      const n = Math.max(12, Math.round((w * h) / 5));
+      parts = Array.from({ length: n }, () => { const p = spawn(); p.life = Math.random(); return p; });
+    }
+    function frame(t) {
+      const dt = Math.min(0.05, (t - last) / 1000);
+      last = t;
+      if (!sp.isConnected) return;
+      // невидимый спойлер (другая вкладка, открытый) не рисуем — экономим процессор
+      if (sp.offsetParent === null || sp.classList.contains('open')) { requestAnimationFrame(frame); return; }
+      const r = canvas.getBoundingClientRect();
+      if (Math.abs(r.width - w) > 0.5 || Math.abs(r.height - h) > 0.5) resize();
+      if (t - colorAt > 500) { color = getComputedStyle(sp.parentElement).color; colorAt = t; }
+      const still = document.documentElement.classList.contains('no-anim');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = color;
+      for (const p of parts) {
+        if (!still) {
+          p.life += dt * p.speed;
+          if (p.life >= 1) spawn(p);
+          p.x += p.vx * dt; p.y += p.vy * dt;
+        }
+        ctx.globalAlpha = still ? 0.7 : Math.sin(p.life * Math.PI);
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      requestAnimationFrame(frame);
+    }
+    sp.addEventListener('click', (e) => {
+      e.stopPropagation();
+      sp.classList.toggle('open');
+    });
+    requestAnimationFrame((t) => { resize(); last = t; frame(t); });
+  });
+}
+initSpoilers();
 theme();
 document.fonts.ready.then(() => send('ready'));
 </script>

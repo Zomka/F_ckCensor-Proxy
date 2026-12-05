@@ -26,8 +26,12 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 /// false, если программа уже запущена; тогда её окно выводится вперёд.
-pub fn single_instance() -> bool {
+pub fn single_instance(wait_for_old: bool) -> bool {
     unsafe {
+        if wait_for_old {
+            // После обновления прежний процесс ещё закрывается и держит мьютекс.
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
         // Хэндл не закрывается: мьютекс живёт до конца процесса.
         CreateMutexW(null(), 0, wide("Local\\F_ckCensorProxy").as_ptr());
         if GetLastError() != ERROR_ALREADY_EXISTS {

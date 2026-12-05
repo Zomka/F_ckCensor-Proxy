@@ -1,0 +1,8 @@
+[Unit]
+Description=F_ckCensor Proxy: обновление до последнего релиза
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -ec 'cd /opt/fkc-proxy; before=$$(runuser -u fkc -- git rev-parse HEAD); runuser -u fkc -- ./update.sh; [ "$$before" = "$$(runuser -u fkc -- git rev-parse HEAD)" ] || systemctl try-restart fkc-proxy'

@@ -11,7 +11,7 @@
       {
         "type": "field",
         "outboundTag": "fkc",
-        "domain": ["full:api.music.yandex.net", "full:raw.githubusercontent.com", "full:mitm.it"]
+        "domain": ["full:api.music.yandex.net", "full:api.music.yandex.ru", "full:raw.githubusercontent.com", "full:mitm.it"]
       }
     ]
   }

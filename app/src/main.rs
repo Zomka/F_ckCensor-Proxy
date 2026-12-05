@@ -3,6 +3,7 @@
 
 mod engine;
 mod sys;
+mod update;
 
 use std::process::Child;
 
@@ -25,6 +26,9 @@ enum Msg {
     Engine(engine::Line),
     Menu(String),
     ShowWindow,
+    /// Результат проверки: тег новой версии, если она есть.
+    Checked(Result<Option<String>, String>),
+    Installed(Result<(), String>),
 }
 
 struct Settings {
@@ -33,6 +37,8 @@ struct Settings {
     hide_to_tray: bool,
     animations: bool,
     theme: String,
+    /// None, пока пользователь не ответил, обновляться ли автоматически.
+    auto_update: Option<bool>,
 }
 
 impl Settings {
@@ -48,12 +54,13 @@ impl Settings {
             hide_to_tray: flag("hideToTray"),
             animations: flag("animations"),
             theme: v["theme"].as_str().unwrap_or("system").to_string(),
+            auto_update: v["autoUpdate"].as_bool(),
         }
     }
 
     fn json(&self) -> Value {
         json!({"port": self.port, "startProxy": self.start_proxy, "hideToTray": self.hide_to_tray,
-               "animations": self.animations, "theme": self.theme})
+               "animations": self.animations, "theme": self.theme, "autoUpdate": self.auto_update})
     }
 
     fn save(&self) {
@@ -69,10 +76,38 @@ struct App {
     stats: engine::Stats,
     error: String,
     firewall: bool,
+    /// Тег найденной новой версии.
+    update: Option<String>,
+    update_note: String,
+    busy: bool,
     proxy: EventLoopProxy<Msg>,
 }
 
 impl App {
+    fn check_update(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.update_note = "проверяем обновления".into();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let _ = proxy.send_event(Msg::Checked(update::check()));
+        });
+    }
+
+    fn install_update(&mut self) {
+        let Some(tag) = self.update.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.busy = true;
+        self.update_note = format!("скачиваем {tag}");
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let _ = proxy.send_event(Msg::Installed(update::install(&tag)));
+        });
+    }
+
     fn start(&mut self) {
         self.stop();
         self.error.clear();
@@ -134,6 +169,9 @@ impl App {
             "autostart": sys::autostart_enabled(),
             "settings": self.settings.json(),
             "version": env!("CARGO_PKG_VERSION"),
+            "update": self.update,
+            "updateNote": self.update_note,
+            "busy": self.busy,
         })
     }
 }
@@ -206,6 +244,12 @@ fn handle(app: &mut App, window: &Window, body: &str) -> bool {
                 "startProxy" => app.settings.start_proxy = on,
                 "hideToTray" => app.settings.hide_to_tray = on,
                 "animations" => app.settings.animations = on,
+                "autoUpdate" => {
+                    app.settings.auto_update = Some(on);
+                    if on {
+                        app.check_update();
+                    }
+                }
                 "theme" => app.settings.theme = value.as_str().unwrap_or("system").to_string(),
                 "port" => {
                     if let Some(port) = value.as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p >= 1024) {
@@ -227,6 +271,8 @@ fn handle(app: &mut App, window: &Window, body: &str) -> bool {
             }
         }
         "original" => sys::open(ORIGINAL),
+        "checkUpdate" => app.check_update(),
+        "installUpdate" => app.install_update(),
         "dismissError" => app.error.clear(),
         "drag" => {
             let _ = window.drag_window();
@@ -279,8 +325,12 @@ fn tray(proxy: &EventLoopProxy<Msg>) -> (TrayIcon, MenuItem) {
 }
 
 fn main() {
-    if !sys::single_instance() {
+    let updated = std::env::args().any(|a| a == "--updated");
+    if !sys::single_instance(updated) {
         return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::fs::remove_file(exe.with_extension("old"));
     }
     let hidden = std::env::args().any(|a| a == "--tray");
     let event_loop = EventLoopBuilder::<Msg>::with_user_event().build();
@@ -321,6 +371,9 @@ fn main() {
         stats: engine::Stats::default(),
         error: String::new(),
         firewall: true,
+        update: None,
+        update_note: String::new(),
+        busy: false,
         proxy: proxy.clone(),
     };
     let mut tray_items: Option<(TrayIcon, MenuItem)> = None;
@@ -334,6 +387,9 @@ fn main() {
                 tray_items = Some(tray(&proxy));
                 if app.settings.start_proxy {
                     app.start();
+                }
+                if app.settings.auto_update == Some(true) {
+                    app.check_update();
                 }
                 changed = true;
             }
@@ -362,6 +418,39 @@ fn main() {
                     let last = app.stats.tail.iter().rev().find(|l| !l.is_empty()).cloned().unwrap_or_default();
                     app.error = format!("прокси остановился: {last}");
                     changed = true;
+                }
+            }
+            Event::UserEvent(Msg::Checked(result)) => {
+                app.busy = false;
+                changed = true;
+                match result {
+                    Ok(Some(tag)) => {
+                        app.update_note = format!("вышла версия {tag}");
+                        app.update = Some(tag);
+                        // Сразу ставим только с разрешения и сразу после запуска, пока никто не слушает.
+                        if app.settings.auto_update == Some(true) && app.stats.devices.is_empty() {
+                            app.install_update();
+                        }
+                    }
+                    Ok(None) => app.update_note = "у вас последняя версия".into(),
+                    Err(e) => app.update_note = format!("не удалось проверить: {e}"),
+                }
+            }
+            Event::UserEvent(Msg::Installed(result)) => {
+                app.busy = false;
+                changed = true;
+                let restarted = result.and_then(|()| {
+                    app.stop();
+                    let mut next = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+                    next.arg("--updated");
+                    if !window.is_visible() {
+                        next.arg("--tray");
+                    }
+                    next.spawn().map_err(|e| e.to_string())
+                });
+                match restarted {
+                    Ok(_) => quit = true,
+                    Err(e) => app.update_note = format!("обновление не установилось: {e}"),
                 }
             }
             Event::UserEvent(Msg::Menu(id)) => {

@@ -14,7 +14,7 @@ args = [str(ROOT / "app" / "engine" / "engine_main.py"), "--name", "fkc-engine",
 for name in ADDON:
     args += ["--add-data", f"{ROOT / name};."]
 # Аддон грузится из исходника, поэтому его импорты PyInstaller сам не видит.
-for module in ("asyncio", "ipaddress", "json", "socket", "urllib.parse", "urllib.request"):
+for module in ("asyncio", "cryptography.hazmat.primitives.serialization.pkcs12", "ipaddress", "json", "socket", "urllib.parse", "urllib.request"):
     args += ["--hidden-import", module]
 args += ["--collect-submodules", "mutagen", "--collect-all", "imageio_ffmpeg"]
 PyInstaller.__main__.run(args)

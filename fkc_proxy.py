@@ -31,6 +31,7 @@ from fkc_meta import ALBUM_PATH, ARTIST_PATH, TRACKS_PATH, is_custom  # noqa: E4
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 DEBUG = os.environ.get("FKC_DEBUG") == "1"
 UA = "fkc-proxy"
+REFRESH_SECONDS = int(os.environ.get("FKC_REFRESH_SECONDS") or 600)
 LIST_URL = "https://raw.githubusercontent.com/fcensor-data/FkCensorData/main/list_v2.json"
 # Приложение для Windows задаёт отдельную папку, чтобы кэш переживал обновления.
 DATA = Path(os.environ.get("FKC_DATA_DIR") or Path(__file__).resolve().parent)
@@ -125,13 +126,18 @@ def build_replacements(data):
     return result
 
 
+def fetch_list():
+    req = urllib.request.Request(LIST_URL, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        raw = r.read()
+    data = json.loads(raw)
+    CACHE.write_bytes(raw)
+    return data
+
+
 def load_list():
     try:
-        req = urllib.request.Request(LIST_URL, headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=60) as r:
-            raw = r.read()
-        CACHE.write_bytes(raw)
-        return json.loads(raw)
+        return fetch_list()
     except Exception as e:
         ctx.log.warn(f"[fkc] база не загрузилась ({e}), беру {CACHE.name}")
         return json.loads(CACHE.read_text(encoding="utf-8"))
@@ -231,19 +237,38 @@ class FkcProxy:
             BODY_DIR.mkdir(parents=True, exist_ok=True)
 
     def running(self):
-        data = load_list()
-        self.repl = build_replacements(data)
-        self.meta = fkc_meta.Meta(data)
-        self.meta.set_template(load_template())
+        self.template = load_template()
         self.block_tpl = load_block_template()
         self.public_tracks = {}
-        self.artist_cache = {}
-        ctx.log.info(f"[fkc] в базе {len(self.repl)} аудиозамен, {len(self.meta.albums)} альбомов")
+        self.use_list(load_list())
+        self.refresher = asyncio.get_running_loop().create_task(self.refresh_list())
         try:
             ensure_cert_files(Path(ctx.options.confdir).expanduser())
         except (OSError, ValueError) as e:
             ctx.log.warn(f"[fkc] не создались файлы сертификата: {e}")
         self.print_phone_hint()
+
+    def use_list(self, data):
+        meta = fkc_meta.Meta(data)
+        meta.set_template(self.template)
+        self.data, self.meta, self.repl = data, meta, build_replacements(data)
+        self.artist_cache = {}
+        ctx.log.info(f"[fkc] в базе {len(self.repl)} аудиозамен, {len(self.meta.albums)} альбомов")
+
+    async def refresh_list(self):
+        """Автор пополняет базу, а прокси на сервере работает неделями."""
+        while True:
+            await asyncio.sleep(REFRESH_SECONDS)
+            try:
+                data = await asyncio.to_thread(fetch_list)
+                if data != self.data:
+                    self.use_list(data)
+            except Exception as e:
+                ctx.log.warn(f"[fkc] база не обновилась ({e}), работаю с прежней")
+
+    def done(self):
+        if getattr(self, "refresher", None):
+            self.refresher.cancel()
 
     @staticmethod
     def print_phone_hint():
@@ -403,19 +428,25 @@ class FkcProxy:
         return CACHE_DIR / f"{tid}.audio"
 
     def cached(self, tid):
-        return self.cache_path(tid).exists()
+        return self.audio_info(tid) is not None
 
     def audio_info(self, tid):
-        if tid not in self.formats and self.cached(tid):
-            self.formats[tid] = fkc_audio.load_info(self.cache_path(tid))
-        return self.formats.get(tid)
+        """Сведения о файле в кэше, если он скачан по нынешней ссылке из базы."""
+        path = self.cache_path(tid)
+        if not path.exists():
+            return None
+        if tid not in self.formats:
+            self.formats[tid] = fkc_audio.load_info(path)
+        info = self.formats[tid]
+        return info if info and info.get("src") == self.repl.get(tid) else None
 
     def download(self, tid):
-        req = urllib.request.Request(self.repl[tid], headers={"User-Agent": UA})
+        url = self.repl[tid]
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=60) as r:
             raw = r.read()
         data, info = fkc_audio.prepare(raw, FFMPEG)
-        info["cut"] = len(raw) - len(data)
+        info["cut"], info["src"] = len(raw) - len(data), url
         fkc_audio.save(self.cache_path(tid), data, info)
         self.formats[tid] = info
         return info

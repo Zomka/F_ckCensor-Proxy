@@ -31,3 +31,9 @@ cargo build --release --features bundled --manifest-path app/Cargo.toml
 ## Релиз
 
 Тег вида `v0.1.0` запускает `.github/workflows/release.yml`: он собирает exe и прикладывает его к релизу вместе с контрольной суммой. Версию в `app/Cargo.toml` держите такой же, как в теге.
+
+## Проверки перед сборкой
+
+В корне репозитория в окружении с зависимостями из `requirements.txt` выполните `python -m unittest discover -s tests -v`. Тесты движка используют временные файлы и локальный FFmpeg. Сеть и аккаунт Яндекс Музыки им не нужны.
+
+В Windows выполните `cargo test --locked --manifest-path app/Cargo.toml`. Готовность движка передаётся строкой `FKC_EVENT` с JSON. Статус базы может меняться уже после запуска процесса. Окно учитывает только события текущего запуска.

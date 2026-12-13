@@ -4,10 +4,7 @@
 или начинается с большого тега ID3. MP3 очищается от тегов, AAC в MP4 отдаётся как есть,
 остальное перекодируется в MP3 320 кбит/с.
 """
-import io
-import json
 import subprocess
-from pathlib import Path
 
 BITRATES = {  # MPEG-1 Layer III, кбит/с по индексу
     1: [None, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, None],
@@ -48,7 +45,7 @@ def frame_len(b, i):
 
 def strip_mp3(b):
     start = 0
-    if b[:3] == b"ID3":
+    if b[:3] == b"ID3" and len(b) >= 10:
         size = (b[6] & 0x7F) << 21 | (b[7] & 0x7F) << 14 | (b[8] & 0x7F) << 7 | (b[9] & 0x7F)
         start = 10 + size + (10 if b[5] & 0x10 else 0)  # футер ID3v2.4
     # Нужен кадр, за которым идут ещё два, иначе байты обложки можно принять за заголовок.
@@ -64,58 +61,33 @@ def strip_mp3(b):
     return b[i:end]
 
 
-def bitrate_of(data, kind):
-    try:
-        if kind == "mp3":
-            from mutagen.mp3 import MP3
-            return int(MP3(io.BytesIO(data)).info.bitrate // 1000)
-        from mutagen.mp4 import MP4
-        return int(MP4(io.BytesIO(data)).info.bitrate // 1000)
-    except Exception:
-        return 0
-
-
-def mp4_codec(data):
-    try:
-        from mutagen.mp4 import MP4
-        return (MP4(io.BytesIO(data)).info.codec or "").lower()
-    except Exception:
-        return ""
-
-
-def to_mp3(data, ffmpeg):
-    p = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-vn",
+def to_mp3(path, ffmpeg):
+    # FFmpeg может перемотать входной файл (у части MP4 таблица фрагментов в конце).
+    p = subprocess.run([ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(path), "-vn",
                         "-map_metadata", "-1", "-c:a", "libmp3lame", "-b:a", "320k", "-f", "mp3", "pipe:1"],
-                       input=data, capture_output=True, timeout=180)
+                       capture_output=True, timeout=180)
     if p.returncode != 0 or not p.stdout:
         raise RuntimeError(p.stderr.decode("utf-8", "replace")[:300])
-    return strip_mp3(p.stdout)  # ffmpeg добавляет тег ID3; Xing-кадр с длительностью остаётся
+    return strip_mp3(p.stdout)
 
 
-def prepare(raw, ffmpeg):
-    """→ (данные, {codec, mime, bitrate, source})"""
-    kind = sniff(raw)
-    if kind in ("id3", "mpeg"):
-        data = strip_mp3(raw)
-        if frame_len(data, 0):
-            return data, {"codec": "mp3", "mime": "audio/mpeg", "bitrate": bitrate_of(data, "mp3") or 320,
-                          "source": kind}
-    if kind == "mp4" and mp4_codec(raw).startswith("mp4a"):
-        return raw, {"codec": "aac-mp4", "mime": "audio/mp4", "bitrate": bitrate_of(raw, "mp4") or 256,
-                     "source": "mp4"}
-    data = to_mp3(raw, ffmpeg)
-    return data, {"codec": "mp3", "mime": "audio/mpeg", "bitrate": 320, "source": f"{kind}->mp3"}
+def prepare(path, ffmpeg, force_mp3=False):
+    """→ (данные, кодек, битрейт в кбит/с). Большие FLAC читает сам FFmpeg."""
+    from mutagen import MutagenError
+    from mutagen.mp3 import MP3
+    from mutagen.mp4 import MP4
 
-
-def save(path: Path, data, info):
-    part = path.with_suffix(".part")
-    part.write_bytes(data)
-    path.with_suffix(".json").write_text(json.dumps(info), encoding="utf-8")
-    part.replace(path)
-
-
-def load_info(path: Path):
+    with path.open("rb") as f:
+        kind = sniff(f.read(10))
     try:
-        return json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
-    except Exception:
-        return None
+        if kind in ("id3", "mpeg"):
+            data = strip_mp3(path.read_bytes())
+            if 0 < frame_len(data, 0) <= len(data):
+                return data, "mp3", int(MP3(path).info.bitrate // 1000) or 320
+        if kind == "mp4" and not force_mp3:
+            info = MP4(path).info
+            if (info.codec or "").lower().startswith("mp4a"):
+                return path.read_bytes(), "aac-mp4", int(info.bitrate // 1000) or 256
+    except (MutagenError, ValueError):
+        pass  # нестандартный заголовок: пробуем декодировать через FFmpeg
+    return to_mp3(path, ffmpeg), "mp3", 320

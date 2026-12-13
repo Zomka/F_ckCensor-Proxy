@@ -138,9 +138,9 @@ impl App {
     }
 
     fn status(&self) -> &'static str {
-        match (&self.child, self.stats.tracks) {
+        match (&self.child, self.stats.ready) {
             (None, _) => "off",
-            (Some(_), 0) => "starting",
+            (Some(_), false) => "starting",
             _ => "on",
         }
     }
@@ -158,6 +158,7 @@ impl App {
             .collect();
         json!({
             "status": self.status(),
+            "database": self.stats.database,
             "error": self.error,
             "firewall": self.firewall,
             "tracks": self.stats.tracks,
@@ -403,11 +404,12 @@ fn main() {
                 }
                 changed = true;
             }
-            Event::UserEvent(Msg::Engine(engine::Line::Output(line))) => {
-                let loading = app.stats.tracks == 0;
+            Event::UserEvent(Msg::Engine(engine::Line::Output(run, line)))
+                if run == app.run && app.child.is_some() =>
+            {
+                let loading = !app.stats.ready;
                 changed = app.stats.feed(&line);
-                // Пока движок грузил базу, правило брандмауэра успело добавиться.
-                if loading && app.stats.tracks > 0 {
+                if loading && app.stats.ready {
                     app.firewall = sys::firewall_ready(&engine::exe_path());
                 }
             }

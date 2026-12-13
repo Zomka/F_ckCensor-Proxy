@@ -1,5 +1,6 @@
 //! Движок прокси (mitmproxy с аддоном F_ckCensor): распаковка, запуск и разбор вывода.
-use std::collections::VecDeque;
+mod stats;
+pub use stats::Stats;
 use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
 use std::os::windows::process::CommandExt;
@@ -61,7 +62,7 @@ pub fn unpack() -> Result<(), String> {
 }
 
 pub enum Line {
-    Output(String),
+    Output(u64, String),
     /// Вывод закончился: движок номер N завершился.
     Closed(u64),
 }
@@ -99,77 +100,23 @@ where
     let out = child.stdout.take().expect("stdout");
     let err = child.stderr.take().expect("stderr");
     let errors = on_line.clone();
-    thread::spawn(move || read_lines(err, errors));
+    thread::spawn(move || read_lines(run, err, errors));
     thread::spawn(move || {
-        read_lines(out, on_line.clone());
+        read_lines(run, out, on_line.clone());
         on_line(Line::Closed(run));
     });
     Ok(child)
 }
 
-fn read_lines<R: Read, F: Fn(Line)>(src: R, on_line: F) {
+fn read_lines<R: Read, F: Fn(Line)>(run: u64, src: R, on_line: F) {
     for line in BufReader::new(src).split(b'\n').map_while(Result::ok) {
-        on_line(Line::Output(String::from_utf8_lossy(&line).trim_end().to_string()));
-    }
-}
-
-/// То, что окно показывает о работе движка.
-#[derive(Default)]
-pub struct Stats {
-    pub tracks: u32,
-    pub albums: u32,
-    pub played: std::collections::HashSet<String>,
-    pub devices: std::collections::HashSet<String>,
-    pub cert_rejected: bool,
-    pub tail: VecDeque<String>,
-}
-
-impl Stats {
-    /// true, если изменилось что-то видимое в окне.
-    pub fn feed(&mut self, line: &str) -> bool {
-        if self.tail.len() == 40 {
-            self.tail.pop_front();
-        }
-        self.tail.push_back(line.to_string());
-        let Some(msg) = line.split_once("[fkc] ").map(|(_, m)| m) else {
-            return false;
-        };
-        let words: Vec<&str> = msg.split_whitespace().collect();
-        if msg.starts_with("в базе ") {
-            self.tracks = words.get(2).and_then(|w| w.parse().ok()).unwrap_or(0);
-            self.albums = words.get(4).and_then(|w| w.parse().ok()).unwrap_or(0);
-        } else if msg.starts_with("подключилось устройство ") {
-            self.devices.insert(words[2].to_string());
-        } else if msg.starts_with("<<< MP3 ") || msg.starts_with(">>> MP3 ") {
-            return self.played.insert(words[2].to_string());
-        } else if msg.starts_with("!!! КЛИЕНТ ОТВЕРГ СЕРТИФИКАТ") {
-            self.cert_rejected = true;
-        } else {
-            return false;
-        }
-        true
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Stats;
-
-    #[test]
-    fn reads_addon_output() {
-        let mut s = Stats::default();
-        assert!(s.feed("[19:41:06.195] [fkc] в базе 2579 аудиозамен, 75 альбомов"));
-        assert!(s.feed("[19:41:07.000] [fkc] подключилось устройство 192.168.1.20"));
-        assert!(s.feed("[19:41:08.000] [fkc] <<< MP3 42 из кэша: весь → HTTP 200"));
-        assert!(!s.feed("[19:41:09.000] [fkc] <<< MP3 42 из кэша: bytes=0-1 → HTTP 206"));
-        assert!(!s.feed("HTTP(S) proxy listening at *:8080."));
-        assert_eq!((s.tracks, s.albums, s.played.len(), s.devices.len()), (2579, 75, 1, 1));
+        on_line(Line::Output(run, String::from_utf8_lossy(&line).trim_end().to_string()));
     }
 }
 
 #[cfg(all(test, feature = "bundled"))]
 mod bundled_tests {
-    /// Распаковывает вшитый движок и ждёт загрузки базы: cargo test --features bundled -- --ignored
+    /// Распаковывает вшитый движок и ждёт сигнала готовности: cargo test --features bundled -- --ignored
     #[test]
     #[ignore = "нужна сеть, пишет в %LOCALAPPDATA%"]
     fn engine_starts() {
@@ -179,9 +126,9 @@ mod bundled_tests {
         })
         .expect("запуск");
         let mut stats = super::Stats::default();
-        while stats.tracks == 0 {
+        while !stats.ready {
             match rx.recv_timeout(std::time::Duration::from_secs(90)).expect("движок молчит") {
-                super::Line::Output(line) => {
+                super::Line::Output(_, line) => {
                     stats.feed(&line);
                 }
                 super::Line::Closed(_) => panic!("движок завершился: {:?}", stats.tail),

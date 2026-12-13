@@ -237,9 +237,12 @@ window.fkcPush = (state) => {
   theme();
   document.documentElement.classList.toggle('no-anim', !S.settings.animations);
   const on = S.status !== 'off';
-  $('dot').className = 'dot ' + S.status;
-  $('st-title').textContent = { off: 'прокси выключен', starting: 'запускается', on: 'цензура отключена' }[S.status];
-  $('st-sub').textContent = { off: 'нажмите «включить»', starting: 'загружаем базу замен', on: 'порт ' + S.settings.port + ', альбомов в базе: ' + S.albums }[S.status];
+  const limited = S.status === 'on' && !S.tracks;
+  $('dot').className = 'dot ' + (limited ? 'starting' : S.status);
+  $('st-title').textContent = { off: 'прокси выключен', starting: 'запускается', on: limited ? 'прокси включён' : 'цензура отключена' }[S.status];
+  const db = { loading: 'загружаем базу замен', offline: 'без замен · повторяем загрузку базы', cache: 'база из кэша' };
+  const details = db[S.database] || 'альбомов в базе: ' + S.albums;
+  $('st-sub').textContent = { off: 'нажмите «включить»', starting: 'запускаем движок', on: 'порт ' + S.settings.port + ', ' + details }[S.status];
   $('st-btn').textContent = on ? 'выключить' : 'включить';
   $('st-btn').classList.toggle('light', on);
   $('err').hidden = !S.error;

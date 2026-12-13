@@ -3,6 +3,7 @@ __pycache__/
 cache/
 logs/
 list_v2.json
+list_v2.json.bak
 template_album.json
 template_block.json
 .claude-flow/

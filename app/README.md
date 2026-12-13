@@ -30,7 +30,9 @@ cargo build --release --features bundled --manifest-path app/Cargo.toml
 
 ## Релиз
 
-Тег вида `v0.1.0` запускает `.github/workflows/release.yml`: он собирает exe и прикладывает его к релизу вместе с контрольной суммой. Версию в `app/Cargo.toml` держите такой же, как в теге.
+Соберите и проверьте приложение на Windows локально. Версия в `app/Cargo.toml` должна совпадать с номером в теге без префикса `v`. В GitHub Releases загрузите проверенный `F_ckCensor-Proxy.exe` и `SHA256.txt`. Для автообновления в строке после хеша SHA-256 нужны два пробела перед именем файла.
+
+Резервную сборку в GitHub Actions можно запустить вручную через **Actions → Сборка приложения для Windows → Run workflow**. Workflow `.github/workflows/release.yml` сохраняет файлы как артефакт без публикации релиза. Отправка тега сборку не запускает.
 
 ## Проверки перед сборкой
 

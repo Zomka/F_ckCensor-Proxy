@@ -1,6 +1,6 @@
 # Приложение для Windows
 
-Окно и значок в трее на Rust (tao, wry, tray-icon). Внутри exe лежит движок: Python, mitmproxy и аддон из корня репозитория, упакованные PyInstaller. Пользователю Python ставить не нужно.
+Окно и значок в трее на Rust (tao, wry, tray-icon). В версии 0.2.2 внутри exe лежат Python, mitmproxy, FFmpeg и аддон из корня репозитория, упакованные PyInstaller. Для окна требуется Microsoft Edge WebView2 Runtime.
 
 Оформление, шрифт IBM Plex Mono (лицензия в `ui/fonts/OFL.txt`) и значок взяты из [S4YN3X/F_ckCensor](https://github.com/S4YN3X/F_ckCensor) (MIT).
 
@@ -22,10 +22,11 @@ cargo run
 Из корня репозитория:
 
 ```powershell
-pip install -r requirements.txt pyinstaller
-python app/engine/build.py build
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt pyinstaller
+.\.venv\Scripts\python.exe app/engine/build.py build
 $env:FKC_ENGINE_ZIP = (Resolve-Path build/engine.zip).Path
-cargo build --release --features bundled --manifest-path app/Cargo.toml
+cargo build --release --locked --features bundled --manifest-path app/Cargo.toml
 ```
 
 ## Релиз
@@ -38,4 +39,6 @@ cargo build --release --features bundled --manifest-path app/Cargo.toml
 
 В корне репозитория в окружении с зависимостями из `requirements.txt` выполните `python -m unittest discover -s tests -v`. Тесты движка используют временные файлы и локальный FFmpeg. Сеть и аккаунт Яндекс Музыки им не нужны.
 
-В Windows выполните `cargo test --locked --manifest-path app/Cargo.toml`. Готовность движка передаётся строкой `FKC_EVENT` с JSON. Статус базы может меняться уже после запуска процесса. Окно учитывает только события текущего запуска.
+В Windows выполните `cargo test --release --locked --manifest-path app/Cargo.toml`. Для проверки встроенного движка передайте `--features bundled -- --ignored` при заданном `FKC_ENGINE_ZIP`. Перед этой проверкой укажите временные `LOCALAPPDATA` и `USERPROFILE`, уберите `FKC_ENGINE_DIR` из окружения и задайте `FKC_LOCAL_ONLY=1`. Так тест использует собственные настройки и сертификат. Этот же режим позволяет проверять окно и прокси на одном ПК без правила брандмауэра. Прокси в этом режиме слушает только `127.0.0.1`.
+
+Готовность движка передаётся строкой `FKC_EVENT` с JSON. Статус базы может меняться уже после запуска процесса. Окно учитывает только события текущего запуска.

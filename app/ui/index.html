@@ -240,8 +240,9 @@ window.fkcPush = (state) => {
   const limited = S.status === 'on' && !S.tracks;
   $('dot').className = 'dot ' + (limited ? 'starting' : S.status);
   $('st-title').textContent = { off: 'прокси выключен', starting: 'запускается', on: limited ? 'прокси включён' : 'цензура отключена' }[S.status];
-  const db = { loading: 'загружаем базу замен', offline: 'без замен · повторяем загрузку базы', cache: 'база из кэша' };
-  const details = db[S.database] || 'альбомов в базе: ' + S.albums;
+  const albumCount = 'альбомов в базе: ' + S.albums;
+  const db = { loading: 'загружаем базу замен', offline: 'без замен · повторяем загрузку базы', cache: 'база из кэша · ' + albumCount };
+  const details = db[S.database] || albumCount;
   $('st-sub').textContent = { off: 'нажмите «включить»', starting: 'запускаем движок', on: 'порт ' + S.settings.port + ', ' + details }[S.status];
   $('st-btn').textContent = on ? 'выключить' : 'включить';
   $('st-btn').classList.toggle('light', on);

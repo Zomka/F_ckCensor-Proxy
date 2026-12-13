@@ -1,6 +1,6 @@
 //! Windows: реестр, брандмауэр, один экземпляр, job object для движка.
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command};
@@ -98,22 +98,24 @@ pub fn add_firewall_rule(engine: &Path) {
 }
 
 /// Привязывает движок к программе: Windows завершит его, даже если программу сняли в диспетчере задач.
-pub fn kill_with_parent(child: &Child) {
+pub fn kill_with_parent(child: &Child) -> std::io::Result<OwnedHandle> {
     unsafe {
         let job = CreateJobObjectW(null(), null());
         if job.is_null() {
-            return;
+            return Err(std::io::Error::last_os_error());
         }
+        let owned = OwnedHandle::from_raw_handle(job as _);
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(
+        if SetInformationJobObject(
             job,
             JobObjectExtendedLimitInformation,
             &info as *const _ as *const _,
             std::mem::size_of_val(&info) as u32,
-        );
-        AssignProcessToJobObject(job, child.as_raw_handle() as _);
-        // Хэндл job не закрывается намеренно: он закроется вместе с процессом.
+        ) == 0 || AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(owned)
     }
 }
 

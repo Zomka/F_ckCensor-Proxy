@@ -5,8 +5,6 @@ mod engine;
 mod sys;
 mod update;
 
-use std::process::Child;
-
 use base64::Engine as _;
 use serde_json::{json, Value};
 use tao::dpi::LogicalSize;
@@ -71,7 +69,7 @@ impl Settings {
 
 struct App {
     settings: Settings,
-    child: Option<Child>,
+    child: Option<engine::Running>,
     run: u64,
     stats: engine::Stats,
     error: String,
@@ -111,12 +109,11 @@ impl App {
     fn start(&mut self) {
         self.stop();
         self.error.clear();
-        self.stats = engine::Stats::default();
         self.run += 1;
         let proxy = self.proxy.clone();
         let started = engine::unpack().and_then(|()| {
             // Правило добавляется до запуска, иначе Windows покажет свой запрос и может заблокировать движок.
-            self.firewall = sys::firewall_ready(&engine::exe_path());
+            self.firewall = firewall_ready();
             if !self.firewall {
                 sys::add_firewall_rule(&engine::exe_path());
             }
@@ -131,10 +128,8 @@ impl App {
     }
 
     fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        drop(self.child.take());
+        self.stats = engine::Stats::default();
     }
 
     fn status(&self) -> &'static str {
@@ -147,7 +142,12 @@ impl App {
 
     fn state(&self) -> Value {
         let port = self.settings.port;
-        let addresses: Vec<Value> = sys::lan_addresses()
+        let ips = if engine::local_only() {
+            vec![std::net::Ipv4Addr::LOCALHOST]
+        } else {
+            sys::lan_addresses()
+        };
+        let addresses: Vec<Value> = ips
             .iter()
             .take(3)
             .map(|ip| {
@@ -175,6 +175,10 @@ impl App {
             "busy": self.busy,
         })
     }
+}
+
+fn firewall_ready() -> bool {
+    engine::local_only() || sys::firewall_ready(&engine::exe_path())
 }
 
 fn qr(text: &str) -> String {
@@ -229,10 +233,10 @@ fn handle(app: &mut App, window: &Window, body: &str) -> bool {
                 app.start();
             }
         }
-        "firewall" => {
+        "firewall" if !engine::local_only() => {
             sys::add_firewall_rule(&engine::exe_path());
         }
-        "recheck" => app.firewall = sys::firewall_ready(&engine::exe_path()),
+        "recheck" => app.firewall = firewall_ready(),
         "setting" => {
             let value = &arg["value"];
             let on = value.as_bool().unwrap_or(false);
@@ -410,14 +414,14 @@ fn main() {
                 let loading = !app.stats.ready;
                 changed = app.stats.feed(&line);
                 if loading && app.stats.ready {
-                    app.firewall = sys::firewall_ready(&engine::exe_path());
+                    app.firewall = firewall_ready();
                 }
             }
             Event::UserEvent(Msg::Engine(engine::Line::Closed(run))) => {
                 // Старый движок после перезапуска тоже присылает Closed, он не в счёт.
                 if run == app.run && app.child.is_some() {
-                    app.stop();
                     let last = app.stats.tail.iter().rev().find(|l| !l.is_empty()).cloned().unwrap_or_default();
+                    app.stop();
                     app.error = format!("прокси остановился: {last}");
                     changed = true;
                 }
@@ -434,7 +438,10 @@ fn main() {
                             app.install_update();
                         }
                     }
-                    Ok(None) => app.update_note = "у вас последняя версия".into(),
+                    Ok(None) => {
+                        app.update = None;
+                        app.update_note = "у вас последняя версия".into();
+                    }
                     Err(e) => app.update_note = format!("не удалось проверить: {e}"),
                 }
             }
@@ -468,7 +475,7 @@ fn main() {
             }
             Event::UserEvent(Msg::ShowWindow) => {
                 show(&window);
-                app.firewall = app.child.is_none() || sys::firewall_ready(&engine::exe_path());
+                app.firewall = app.child.is_none() || firewall_ready();
                 changed = true;
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {

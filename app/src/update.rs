@@ -50,10 +50,11 @@ pub fn install(tag: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let new = exe.with_extension("new");
     let sums = curl(&[&format!("{DOWNLOAD}/{tag}/SHA256.txt")])?;
-    curl(&["-o", &new.to_string_lossy(), &format!("{DOWNLOAD}/{tag}/{ASSET}")])?;
-    verify(&new, &String::from_utf8_lossy(&sums)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&new);
-    })?;
+    curl(&["-o", &new.to_string_lossy(), &format!("{DOWNLOAD}/{tag}/{ASSET}")])
+        .and_then(|_| verify(&new, &String::from_utf8_lossy(&sums)))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&new);
+        })?;
     let old = exe.with_extension("old");
     let _ = std::fs::remove_file(&old);
     std::fs::rename(&exe, &old).map_err(|e| format!("не удалось заменить программу: {e}"))?;
@@ -69,8 +70,10 @@ fn verify(file: &Path, sums: &str) -> Result<(), String> {
         .lines()
         .find_map(|l| l.split_once("  ").filter(|(_, name)| name.trim() == ASSET).map(|(h, _)| h.to_lowercase()))
         .ok_or("в SHA256.txt нет суммы программы")?;
-    let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
-    let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let mut file = std::fs::File::open(file).map_err(|e| e.to_string())?;
+    let mut sha = Sha256::new();
+    std::io::copy(&mut file, &mut sha).map_err(|e| e.to_string())?;
+    let got = format!("{:x}", sha.finalize());
     if got == want {
         Ok(())
     } else {
@@ -84,6 +87,7 @@ mod tests {
 
     #[test]
     fn compares_versions() {
+        assert!(newer("v0.2.2", "0.2.1"));
         assert!(newer("v0.2.0", "0.1.0"));
         assert!(newer("v0.10.0", "0.9.0"));
         assert!(!newer("v0.2.0", "0.2.0"));

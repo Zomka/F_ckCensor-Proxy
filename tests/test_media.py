@@ -6,6 +6,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from urllib.parse import urlsplit
 from unittest.mock import Mock, patch
 
 import fkc_audio
@@ -68,6 +69,7 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         cases = [
             ("", 200, b"0123456789", None),
             ("bytes=0-1", 206, b"01", "bytes 0-1/10"),
+            ("BYTES=0-1", 206, b"01", "bytes 0-1/10"),
             ("bytes=8-", 206, b"89", "bytes 8-9/10"),
             ("bytes=-3", 206, b"789", "bytes 7-9/10"),
             ("bytes=8-99", 206, b"89", "bytes 8-9/10"),
@@ -106,13 +108,24 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         old, _, _ = await self.proxy.handle_file_info("/tracks/1/download-info", {}, {})
         entry = old["result"][0]
         self.assertEqual((entry["codec"], entry["bitrateInKbps"]), ("aac-mp4", 256))
-        xml = self.flow("/__fkc/dlinfo/1")
+        xml = self.flow(urlsplit(entry["downloadInfoUrl"]).path)
         await self.proxy.request(xml)
-        self.assertIn(b"/__fkc/mp3/1.m4a", xml.response.content)
-        flow = self.flow("/get-mp3/hash/0/__fkc/mp3/1.m4a")
+        audio_path = urlsplit(body["url"]).path
+        self.assertIn(audio_path.encode(), xml.response.content)
+        flow = self.flow("/get-mp3/hash/0" + audio_path)
         await self.proxy.request(flow)
         self.assertEqual(flow.response.headers["Content-Type"], "audio/mp4")
         self.assertEqual(flow.response.content, b"audio")
+        for etag, status in ((flow.response.headers["ETag"], 206), ('"old"', 200)):
+            ranged = self.flow(audio_path)
+            ranged.request.headers.update({"Range": "bytes=0-1", "If-Range": etag})
+            await self.proxy.request(ranged)
+            self.assertEqual(ranged.response.status_code, status)
+        self.cache.save("1", "url", b"different data", "mp3", 128)
+        await self.proxy.request(flow)
+        await self.proxy.request(xml)
+        self.assertEqual(flow.response.status_code, 503)
+        self.assertEqual(xml.response.status_code, 503)
 
     async def test_timeout_preserves_original_and_does_not_cancel(self):
         future = asyncio.get_running_loop().create_future()
@@ -161,6 +174,72 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(self.media, "schedule", side_effect=schedule):
             self.assertEqual(await self.proxy.prepared(["1"], media.PLAY), {})
+
+    async def test_new_source_waits_for_previous_publication(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def download(url, target):
+            if url == "old":
+                started.set()
+                if not release.wait(5):
+                    raise TimeoutError()
+            target.write_bytes(url.encode())
+
+        def convert(tid, src, source):
+            return self.cache.save(tid, src, source.read_bytes(), "mp3", 128)
+
+        with patch.object(self.media, "download", side_effect=download) as fetch, \
+                patch.object(self.media, "convert", side_effect=convert):
+            old = self.media.schedule("1", "old", media.SINGLE)
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                new = self.media.schedule("1", "new", media.PLAY)
+                same = self.media.schedule("1", "new", media.PLAY)
+                self.assertFalse(new.done())
+            finally:
+                release.set()
+            results = await asyncio.wait_for(asyncio.gather(old, new, same), 5)
+        self.assertEqual([info.src for info in results], ["old", "new", "new"])
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(self.cache.lookup("1", "new"), results[1])
+
+    async def test_stop_keeps_open_download_until_thread_finishes(self):
+        started = threading.Event()
+        release = threading.Event()
+        temp_path = []
+
+        def download(url, target):
+            temp_path.append(target)
+            with target.open("wb") as file:
+                started.set()
+                if not release.wait(5):
+                    raise TimeoutError()
+                file.write(b"audio")
+
+        with patch.object(self.media, "download", side_effect=download), \
+                patch.object(self.media, "convert") as convert:
+            result = self.media.schedule("1", "url", media.PLAY)
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                self.media.close()
+                await asyncio.sleep(0)
+                self.assertTrue(result.cancelled())
+                self.assertTrue(temp_path[0].exists())
+            finally:
+                release.set()
+            async with asyncio.timeout(3):
+                while temp_path[0].parent.exists():
+                    await asyncio.sleep(0.01)
+            convert.assert_not_called()
+
+    def test_slow_download_has_total_deadline(self):
+        response = io.BytesIO(b"audio")
+        response.headers = {}
+        with patch("urllib.request.urlopen", return_value=response), \
+                patch.object(media.time, "monotonic", side_effect=[0, media.DOWNLOAD_TIMEOUT + 1]):
+            with self.assertRaises(TimeoutError):
+                self.media.download("https://example.org/audio", self.root / "source")
 
     async def test_parallel_limits_and_deduplication(self):
         lock = threading.Lock()

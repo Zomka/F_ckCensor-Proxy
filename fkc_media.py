@@ -6,6 +6,8 @@ import logging
 import re
 import shutil
 import tempfile
+import threading
+import time
 import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -16,6 +18,7 @@ from fkc_catalog import UA, atomic_write
 log = logging.getLogger(__name__)
 PLAY, SINGLE, BATCH = range(3)
 PREPARE_TIMEOUT = 30
+DOWNLOAD_TIMEOUT = 90
 MAX_DOWNLOADS = 4
 MAX_CONVERSIONS = 2
 FORMATS = {"mp3": ("mp3", "audio/mpeg"), "aac-mp4": ("m4a", "audio/mp4")}
@@ -58,6 +61,12 @@ class AudioCache:
         # После аварийной остановки мог остаться .part или уже переименованный
         # файл, который ещё не успели записать в манифест.
         for path in self.directory.iterdir():
+            if re.fullmatch(r"\d+\.download\.[\w-]+\.part", path.name) and path.is_dir() and not path.is_symlink():
+                try:
+                    shutil.rmtree(path)
+                except OSError:
+                    log.warning("[fkc] не удалось удалить %s", path.name)
+                continue
             match = re.fullmatch(r"(\d+)\.[0-9a-f]{64}\.audio", path.name)
             if match:
                 tid = match.group(1)
@@ -146,9 +155,11 @@ class Media:
         self.workers = set()
         self.checks = set()
         self.readers = asyncio.Semaphore(4)
-        self.conversions = asyncio.Semaphore(MAX_CONVERSIONS)
+        self.conversions = threading.BoundedSemaphore(MAX_CONVERSIONS)
+        self.closed = threading.Event()
 
     def close(self):
+        self.closed.set()
         for task in self.workers | self.checks:
             task.cancel()
         for job in self.jobs.values():
@@ -162,9 +173,17 @@ class Media:
             task = asyncio.create_task(self.check_cache(tid, job))
             self.checks.add(task)
             task.add_done_callback(self.checks.discard)
-        else:
+        elif job.src == src:
             job.priority = min(job.priority, priority)
+        else:
+            # Публикация двух версий одного трека должна оставаться последовательной.
+            return asyncio.create_task(self.after_previous(tid, src, priority, job))
         return job.result
+
+    async def after_previous(self, tid, src, priority, previous):
+        await asyncio.shield(previous.result)
+        if not self.closed.is_set():
+            return await asyncio.shield(self.schedule(tid, src, priority))
 
     async def check_cache(self, tid, job):
         try:
@@ -188,16 +207,31 @@ class Media:
 
     @staticmethod
     def download(src, path):
+        deadline = time.monotonic() + DOWNLOAD_TIMEOUT
         req = urllib.request.Request(src, headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=PREPARE_TIMEOUT) as response, path.open("wb") as target:
-            shutil.copyfileobj(response, target, length=256 * 1024)
+            for chunk in iter(lambda: response.read1(256 * 1024), b""):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("истекло время загрузки аудио")
+                target.write(chunk)
             expected = response.headers.get("Content-Length")
             if expected and target.tell() != int(expected):
                 raise OSError("аудиофайл загружен не полностью")
 
     def convert(self, tid, src, source):
         data, codec, bitrate = fkc_audio.prepare(source, self.ffmpeg, self.cache.force_mp3)
-        return self.cache.save(tid, src, data, codec, bitrate)
+        if not self.closed.is_set():
+            return self.cache.save(tid, src, data, codec, bitrate)
+
+    def prepare_job(self, tid, src):
+        self.cache.directory.mkdir(parents=True, exist_ok=True)
+        # Рабочий поток владеет временным каталогом до закрытия всех файлов.
+        with tempfile.TemporaryDirectory(dir=self.cache.directory, prefix=f"{tid}.download.", suffix=".part") as directory:
+            source = Path(directory) / "source"
+            self.download(src, source)
+            with self.conversions:
+                if not self.closed.is_set():
+                    return self.convert(tid, src, source)
 
     async def worker(self):
         while True:
@@ -211,12 +245,7 @@ class Media:
             job.state = "DOWNLOADING"
             info = None
             try:
-                with tempfile.TemporaryDirectory() as directory:
-                    tmp = Path(directory) / "source"
-                    await asyncio.to_thread(self.download, job.src, tmp)
-                    async with self.conversions:
-                        job.state = "CONVERTING"
-                        info = await asyncio.to_thread(self.convert, tid, job.src, tmp)
+                info = await asyncio.to_thread(self.prepare_job, tid, job.src)
             except Exception as e:
                 log.warning("[fkc] аудио %s не подготовлено: %s", tid, e)
             finally:

@@ -65,7 +65,8 @@ def to_mp3(path, ffmpeg):
     # FFmpeg может перемотать входной файл (у части MP4 таблица фрагментов в конце).
     p = subprocess.run([ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(path), "-vn",
                         "-map_metadata", "-1", "-c:a", "libmp3lame", "-b:a", "320k", "-f", "mp3", "pipe:1"],
-                       capture_output=True, timeout=180)
+                       capture_output=True, timeout=180,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if p.returncode != 0 or not p.stdout:
         raise RuntimeError(p.stderr.decode("utf-8", "replace")[:300])
     return strip_mp3(p.stdout)

@@ -3,6 +3,7 @@ mod stats;
 pub use stats::Stats;
 use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
+use std::os::windows::io::OwnedHandle;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -18,6 +19,18 @@ const ALLOW_HOSTS: [&str; 3] = [
 
 pub fn home() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("F_ckCensorProxy")
+}
+
+pub fn listen_host() -> &'static str {
+    if std::env::var("FKC_LOCAL_ONLY").as_deref() == Ok("1") {
+        "127.0.0.1"
+    } else {
+        "0.0.0.0"
+    }
+}
+
+pub fn local_only() -> bool {
+    listen_host() == "127.0.0.1"
 }
 
 /// Исходники репозитория для разработки: FKC_ENGINE_DIR указывает на папку с .venv.
@@ -40,8 +53,10 @@ pub fn unpack() -> Result<(), String> {
     }
     let dir = home().join("engine");
     let stamp = dir.join("stamp");
-    let want = format!("{} {}", env!("CARGO_PKG_VERSION"), ZIP.len());
-    if std::fs::read_to_string(&stamp).is_ok_and(|s| s == want) && exe_path().exists() {
+    use sha2::{Digest, Sha256};
+    static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let want = STAMP.get_or_init(|| format!("{} {:x}", env!("CARGO_PKG_VERSION"), Sha256::digest(ZIP)));
+    if std::fs::read_to_string(&stamp).is_ok_and(|s| &s == want) && exe_path().exists() {
         return Ok(());
     }
     if dir.exists() {
@@ -67,19 +82,30 @@ pub enum Line {
     Closed(u64),
 }
 
-pub fn start<F>(port: u16, run: u64, on_line: F) -> Result<Child, String>
+pub struct Running {
+    child: Child,
+    job: Option<OwnedHandle>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // Закрытие job завершает движок и его дочерние процессы, включая FFmpeg.
+        drop(self.job.take());
+        let _ = self.child.wait();
+    }
+}
+
+pub fn start<F>(port: u16, run: u64, on_line: F) -> Result<Running, String>
 where
     F: Fn(Line) + Send + Clone + 'static,
 {
     unpack()?;
-    if TcpListener::bind(("0.0.0.0", port)).is_err() {
-        return Err(format!("порт {port} занят другой программой. закройте её или смените порт в настройках"));
-    }
+    check_port(port)?;
     let mut cmd = Command::new(exe_path());
     if let Some(dir) = dev_dir() {
         cmd.arg("-s").arg(dir.join("fkc_proxy.py"));
     }
-    cmd.args(["--listen-host", "0.0.0.0", "--listen-port", &port.to_string(), "--set", "flow_detail=0"]);
+    cmd.args(["--listen-host", listen_host(), "--listen-port", &port.to_string(), "--set", "flow_detail=0"]);
     for host in ALLOW_HOSTS {
         cmd.args(["--allow-hosts", host]);
     }
@@ -95,17 +121,42 @@ where
         .creation_flags(sys::CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("движок не запустился: {e}"))?;
-    sys::kill_with_parent(&child);
+    let job = match sys::kill_with_parent(&child) {
+        Ok(job) => job,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("не удалось привязать движок к приложению: {e}"));
+        }
+    };
 
     let out = child.stdout.take().expect("stdout");
     let err = child.stderr.take().expect("stderr");
     let errors = on_line.clone();
-    thread::spawn(move || read_lines(run, err, errors));
+    let stderr = thread::spawn(move || read_lines(run, err, errors));
     thread::spawn(move || {
         read_lines(run, out, on_line.clone());
+        let _ = stderr.join();
         on_line(Line::Closed(run));
     });
-    Ok(child)
+    Ok(Running { child, job: Some(job) })
+}
+
+fn check_port(port: u16) -> Result<(), String> {
+    use std::io::ErrorKind::AddrInUse;
+    for attempt in 0..=4 {
+        match TcpListener::bind((listen_host(), port)) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == AddrInUse && attempt < 4 => {
+                thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) if e.kind() == AddrInUse => {
+                return Err(format!("порт {port} занят другой программой. закройте её или смените порт в настройках"));
+            }
+            Err(e) => return Err(format!("не удалось открыть порт {port}: {e}")),
+        }
+    }
+    unreachable!()
 }
 
 fn read_lines<R: Read, F: Fn(Line)>(run: u64, src: R, on_line: F) {
@@ -121,20 +172,30 @@ mod bundled_tests {
     #[ignore = "нужна сеть, пишет в %LOCALAPPDATA%"]
     fn engine_starts() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut child = super::start(8095, 1, move |line| {
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap().local_addr().unwrap().port();
+        let child = super::start(port, 1, move |line| {
             let _ = tx.send(line);
         })
         .expect("запуск");
         let mut stats = super::Stats::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
         while !stats.ready {
-            match rx.recv_timeout(std::time::Duration::from_secs(90)).expect("движок молчит") {
+            match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .expect("движок молчит") {
                 super::Line::Output(_, line) => {
                     stats.feed(&line);
                 }
                 super::Line::Closed(_) => panic!("движок завершился: {:?}", stats.tail),
             }
         }
-        child.kill().unwrap();
-        child.wait().unwrap();
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+        drop(child);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !matches!(rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())),
+                        Ok(super::Line::Closed(1))) {
+            assert!(std::time::Instant::now() < deadline, "движок не завершился");
+        }
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
     }
 }

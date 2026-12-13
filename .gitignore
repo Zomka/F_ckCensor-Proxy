@@ -9,4 +9,5 @@ template_block.json
 .claude-flow/
 build/
 app/target/
+dist/
 .autoupdate

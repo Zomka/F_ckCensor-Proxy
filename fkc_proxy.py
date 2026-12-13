@@ -19,6 +19,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections import OrderedDict
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from pathlib import Path
@@ -38,6 +39,7 @@ DEBUG = os.environ.get("FKC_DEBUG") == "1"
 UA = catalog.UA
 REFRESH_SECONDS = int(os.environ.get("FKC_REFRESH_SECONDS") or 600)
 RETRY_SECONDS = 30
+TRACK_CACHE_LIMIT = 2048
 # Приложение для Windows задаёт отдельную папку, чтобы кэш переживал обновления.
 DATA = Path(os.environ.get("FKC_DATA_DIR") or Path(__file__).resolve().parent)
 LOG_DIR = DATA / "logs"
@@ -52,8 +54,8 @@ FKC_HOST = "raw.githubusercontent.com"
 FKC_PREFIX = "/__fkc/"
 # CSP веб-страницы и настольного приложения не пускает аудио с GitHub, а *.yandex.net пускает.
 WEB_HOST = "api.music.yandex.net"
-MP3_RE = re.compile(r"/__fkc/mp3/(\d+)(?:\.\w+)?$")
-DLINFO_RE = re.compile(r"^/__fkc/dlinfo/(\d+)")
+MP3_RE = re.compile(r"/__fkc/mp3/(?:(?P<digest>[0-9a-f]{64})/)?(?P<track>\d+)(?:\.\w+)?$")
+DLINFO_RE = re.compile(r"^/__fkc/dlinfo/(?:(?P<digest>[0-9a-f]{64})/)?(?P<track>\d+)$")
 COVER_RE = re.compile(r"^/__fkc/cover/(\d+)/")
 YANDEX_RE = re.compile(r"(^|\.)yandex\.(net|ru|com)$")
 FILEINFO_RE = re.compile(r"file-info|download-info", re.I)
@@ -145,7 +147,7 @@ class FkcProxy:
     def __init__(self):
         self.repl = {}
         self.media = media.Media(CACHE_DIR, FFMPEG, force_mp3=os.environ.get("FKC_FORCE_MP3") == "1")
-        self.public_tracks = {}
+        self.public_tracks = OrderedDict()
         self.pending_tracks = {}
         self.track_limit = asyncio.Semaphore(6)
         self.refreshers = []
@@ -197,7 +199,7 @@ class FkcProxy:
         self.meta = current.meta if current else fkc_meta.Meta({})
         self.meta.set_template(self.template)
         self.repl = current.replacements if current else {}
-        self.artist_cache = {}
+        self.artist_cache = set()
         ctx.log.info(f"[fkc] в базе {len(self.repl)} аудиозамен, {len(self.meta.albums)} альбомов")
 
     async def refresh(self, path, url, parse):
@@ -296,7 +298,13 @@ class FkcProxy:
         if local in CERT_FILES:  # сертификат без захода на mitm.it
             ext, mime = CERT_FILES[local]
             cert = Path(ctx.options.confdir).expanduser() / f"mitmproxy-ca-cert.{ext}"
-            flow.response = http.Response.make(200, cert.read_bytes(), {
+            try:
+                data = await asyncio.to_thread(cert.read_bytes)
+            except OSError as e:
+                ctx.log.warn(f"[fkc] сертификат {cert.name} недоступен: {e}")
+                flow.response = http.Response.make(503, b"certificate unavailable")
+                return
+            flow.response = http.Response.make(200, data, {
                 "Content-Type": mime,
                 "Content-Disposition": f'attachment; filename="{cert.name}"'})
             return
@@ -330,28 +338,32 @@ class FkcProxy:
         match = dlinfo or MP3_RE.search(path)
         if not match:
             return
-        tid = match.group(1)
+        tid = match["track"]
         if tid not in self.repl:
             flow.response = http.Response.make(404, b"not in base", cors)
             return
         info = (await self.prepared([tid], media.PLAY)).get(tid)
-        if not info:
+        if not info or (match["digest"] and match["digest"] != info.sha256):
             flow.response = self.unavailable(cors)
             return
         if dlinfo:  # клиент сам соберёт /get-mp3/<md5>/<ts><path>
             xml = (
                 '<?xml version="1.0" encoding="utf-8"?>\n<download-info>'
-                f"<host>{flow.request.host}</host><path>/__fkc/mp3/{tid}.{info.extension}</path>"
+                f"<host>{flow.request.host}</host><path>{self.audio_path(tid, info)}</path>"
                 "<ts>0</ts><region>-1</region><s>fkc</s></download-info>"
             )
             flow.response = http.Response.make(200, xml, {**cors, "Content-Type": "text/xml; charset=utf-8"})
             self.log({"event": "serve_dlinfo", "track": tid})
             return
         rng = flow.request.headers.get("Range", "")
+        validator = flow.request.headers.get("If-Range")
+        if validator is not None and validator != f'"{info.sha256}"':
+            rng = ""
         try:
-            flow.response = await asyncio.to_thread(
-                self.local_response, tid, info, rng, flow.request.method == "HEAD"
-            )
+            async with self.media.readers:
+                flow.response = await asyncio.to_thread(
+                    self.local_response, tid, info, rng, flow.request.method == "HEAD"
+                )
         except OSError as e:
             ctx.log.warn(f"[fkc] файл {tid} изменился при чтении: {e}")
             flow.response = self.unavailable(cors)
@@ -383,7 +395,7 @@ class FkcProxy:
     async def prepared(self, ids, priority):
         tasks = {}
         for tid in ids:
-            if tid in self.repl:
+            if tid in self.repl and tid not in tasks:
                 # Первый запрошенный трек пакета ставим впереди остальной фоновой подготовки.
                 rank = media.SINGLE if priority == media.BATCH and not tasks else priority
                 tasks[tid] = self.media.schedule(tid, self.repl[tid], rank)
@@ -401,9 +413,9 @@ class FkcProxy:
 
     def local_response(self, tid, info, rng, head=False):
         size = info.size
-        headers = {"Content-Type": info.mime, "Accept-Ranges": "bytes"}
+        headers = {"Content-Type": info.mime, "Accept-Ranges": "bytes", "ETag": f'"{info.sha256}"'}
         start, end, status = 0, size - 1, 200
-        match = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", rng.strip()) if rng and not head else None
+        match = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", rng.strip(), re.I) if rng and not head else None
         if match and any(match.groups()):
             a, b = match.groups()
             start = int(a) if a else max(0, size - int(b))
@@ -555,9 +567,12 @@ class FkcProxy:
             self.log({"event": "patched", "path": path, "notes": notes})
 
     def artist_known(self, aid):
-        if aid not in self.artist_cache:
-            self.artist_cache[aid] = bool(self.meta.artist_albums.get(aid) or self.meta.artist_track_ids(aid))
-        return self.artist_cache[aid]
+        if aid in self.artist_cache:
+            return True
+        known = bool(self.meta.artist_albums.get(aid) or self.meta.artist_track_ids(aid))
+        if known:
+            self.artist_cache.add(aid)
+        return known
 
     async def artist_tracks(self, aid):
         ids = [t for t in self.meta.artist_track_ids(aid) if t in self.repl]
@@ -640,6 +655,8 @@ class FkcProxy:
                 self.pending_tracks[tid] = task
                 task.add_done_callback(lambda _: self.pending_tracks.pop(tid, None))
             dto = await asyncio.shield(self.pending_tracks[tid])
+        elif tid in self.public_tracks:
+            self.public_tracks.move_to_end(tid)
         return copy.deepcopy(dto)
 
     async def load_track(self, tid):
@@ -658,6 +675,9 @@ class FkcProxy:
             except (OSError, HTTPException, ValueError, KeyError, TypeError):
                 ttl = 30
             self.public_tracks[tid] = (time.monotonic() + ttl, dto)
+            self.public_tracks.move_to_end(tid)
+            if len(self.public_tracks) > TRACK_CACHE_LIMIT:
+                self.public_tracks.popitem(last=False)
             return dto
 
     async def handle_file_info(self, path, params, body):
@@ -671,7 +691,7 @@ class FkcProxy:
                 body = {"invocationInfo": invocation, "result": [{
                     "codec": info.codec, "gain": False, "preview": False, "direct": False,
                     "bitrateInKbps": info.bitrate,
-                    "downloadInfoUrl": f"https://{FKC_HOST}{FKC_PREFIX}dlinfo/{tid}",
+                    "downloadInfoUrl": f"https://{FKC_HOST}{FKC_PREFIX}dlinfo/{info.sha256}/{tid}",
                 }]}
                 return body, [tid], True
             return body, [], False
@@ -701,8 +721,12 @@ class FkcProxy:
         return body, changed + missing, True
 
     @staticmethod
+    def audio_path(tid, info):
+        return f"{FKC_PREFIX}mp3/{info.sha256}/{tid}.{info.extension}"
+
+    @staticmethod
     def audio_fields(tid, info):
-        url = f"https://{FKC_HOST}{FKC_PREFIX}mp3/{tid}.{info.extension}"
+        url = f"https://{FKC_HOST}{FkcProxy.audio_path(tid, info)}"
         return {"trackId": tid, "realId": tid, "codec": info.codec, "bitrate": info.bitrate,
                 "size": info.size, "transport": "raw", "gain": False, "urls": [url], "url": url}
 

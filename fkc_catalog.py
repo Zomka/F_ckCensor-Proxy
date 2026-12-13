@@ -51,7 +51,10 @@ def parse_album(raw):
 
 def parse_block(raw):
     item = json.loads(raw)["items"][0]
-    if not isinstance(item["data"]["album"], dict) or not isinstance(item["data"].get("artists", []), list):
+    data = item["data"]
+    artists = data.get("artists", [])
+    if (not isinstance(data["album"], dict) or not isinstance(data["album"].get("cover", {}), dict)
+            or not isinstance(artists, list) or not all(isinstance(artist, dict) for artist in artists)):
         raise ValueError("нет шаблона блока альбомов")
     return item
 
@@ -157,7 +160,13 @@ def update(path, url, parse, previous=None):
     """Получать, проверять и записывать в рабочем потоке. previous уже прошла проверку."""
     raw = fetch(url)
     value = parse(raw)
-    if previous is not None and value.data == previous.data and path.is_file() and path.read_bytes() == raw:
+    if previous is not None and value.data == previous.data:
+        try:
+            if path.read_bytes() == raw:
+                return previous
+        except OSError:
+            pass
+        atomic_write(path, raw)
         return previous
     if previous is not None:
         atomic_write(path.with_suffix(".json.bak"), json.dumps(previous.data).encode())

@@ -45,6 +45,21 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.path.read_bytes(), database(2))
                 self.assertEqual(json.loads(self.path.with_suffix(".json.bak").read_bytes()), json.loads(old))
 
+    def test_repair_keeps_previous_generation(self):
+        backup = self.path.with_suffix(".json.bak")
+        backup.write_bytes(database(1))
+        self.path.write_bytes(b"")
+        current = catalog.parse_list(database(2))
+        with patch.object(catalog, "fetch", return_value=database(2)):
+            self.assertIs(catalog.update(self.path, "url", catalog.parse_list, current), current)
+        self.assertEqual(self.path.read_bytes(), database(2))
+        self.assertEqual(backup.read_bytes(), database(1))
+
+    def test_rejects_malformed_block_template(self):
+        for data in ({"album": {}, "artists": ["invalid"]}, {"album": {"cover": []}}):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                catalog.parse_block(json.dumps({"items": [{"data": data}]}).encode())
+
     async def test_corrupt_primary_uses_backup(self):
         self.path.write_bytes(b"bad")
         self.path.with_suffix(".json.bak").write_bytes(database(1))
@@ -82,7 +97,7 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.proxy.repl, {"42": "https://example.org/audio/42"})
 
     async def test_temporary_failures_expire(self):
-        for code, ttl in [(None, 30), (404, 1800), (429, 17), (503, 60)]:
+        for code, ttl in [(None, 30), (404, 1800), (429, 17), (500, 60), (503, 60)]:
             tid = str(code)
             error = HTTPError("url", code, "", {"Retry-After": "17"}, None) if code else TimeoutError()
             fetch = Mock(side_effect=[error, {"id": tid}])

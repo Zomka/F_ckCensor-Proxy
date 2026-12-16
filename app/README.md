@@ -1,6 +1,6 @@
 # Приложение для Windows
 
-Окно и значок в трее на Rust (tao, wry, tray-icon). В версии 0.2.2 внутри exe лежат Python, mitmproxy, FFmpeg и аддон из корня репозитория, упакованные PyInstaller. Для окна требуется Microsoft Edge WebView2 Runtime.
+Окно и значок в трее на Rust (tao, wry, tray-icon). Внутри exe лежат Python, mitmproxy, FFmpeg и аддон из корня репозитория, упакованные PyInstaller. Для окна требуется Microsoft Edge WebView2 Runtime.
 
 Оформление, шрифт IBM Plex Mono (лицензия в `ui/fonts/OFL.txt`) и значок взяты из [S4YN3X/F_ckCensor](https://github.com/S4YN3X/F_ckCensor). Уведомление MIT для материалов проекта есть в [THIRD-PARTY-NOTICES](../THIRD-PARTY-NOTICES).
 

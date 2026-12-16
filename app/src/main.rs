@@ -483,7 +483,7 @@ fn main() {
             Event::UserEvent(Msg::Menu(id)) => {
                 match id.as_str() {
                     "toggle" => {
-                        quit = handle(&mut app, &window, r#"{"cmd":"toggle"}"#);
+                        quit = handle(&mut app, &window, &json!({"cmd": "toggle"}));
                     }
                     "open" => show(&window),
                     "quit" => quit = true,
@@ -497,7 +497,7 @@ fn main() {
                 changed = true;
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                quit = handle(&mut app, &window, r#"{"cmd":"close"}"#);
+                quit = handle(&mut app, &window, &json!({"cmd": "close"}));
             }
             _ => {}
         }

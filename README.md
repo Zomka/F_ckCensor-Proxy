@@ -57,7 +57,7 @@
 
 ### Запуск на Windows
 
-1. Скачайте [F_ckCensor-Proxy.exe](https://github.com/Zomka/F_ckCensor-Proxy/releases/latest/download/F_ckCensor-Proxy.exe). Версия 0.2.2 включает Python, mitmproxy и FFmpeg.
+1. Скачайте [F_ckCensor-Proxy.exe](https://github.com/Zomka/F_ckCensor-Proxy/releases/latest/download/F_ckCensor-Proxy.exe). Приложение включает Python, mitmproxy и FFmpeg.
 2. Запустите. Exe не подписан: если Windows предупредит, нажмите «Подробнее» → «Выполнить в любом случае».
 3. Нажмите «включить» и согласитесь на запрос прав администратора: так добавляется правило брандмауэра для домашней сети.
 4. Ответьте, обновлять ли программу автоматически. Это можно поменять в настройках.

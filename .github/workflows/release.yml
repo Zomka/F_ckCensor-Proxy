@@ -31,6 +31,8 @@ jobs:
           cargo build --release --locked --features bundled --manifest-path app/Cargo.toml
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item app/target/release/F_ckCensor-Proxy.exe out/
+          Copy-Item LICENSE, THIRD-PARTY-NOTICES out/
+          Copy-Item app/ui/fonts/OFL.txt out/IBM-Plex-Mono-OFL.txt
           $hash = (Get-FileHash out/F_ckCensor-Proxy.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  F_ckCensor-Proxy.exe" | Out-File out/SHA256.txt -Encoding ascii
 

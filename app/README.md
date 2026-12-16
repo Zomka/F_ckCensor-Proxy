@@ -2,7 +2,7 @@
 
 Окно и значок в трее на Rust (tao, wry, tray-icon). В версии 0.2.2 внутри exe лежат Python, mitmproxy, FFmpeg и аддон из корня репозитория, упакованные PyInstaller. Для окна требуется Microsoft Edge WebView2 Runtime.
 
-Оформление, шрифт IBM Plex Mono (лицензия в `ui/fonts/OFL.txt`) и значок взяты из [S4YN3X/F_ckCensor](https://github.com/S4YN3X/F_ckCensor) (MIT).
+Оформление, шрифт IBM Plex Mono (лицензия в `ui/fonts/OFL.txt`) и значок взяты из [S4YN3X/F_ckCensor](https://github.com/S4YN3X/F_ckCensor). Уведомление MIT для материалов проекта есть в [THIRD-PARTY-NOTICES](../THIRD-PARTY-NOTICES).
 
 ## Обновления
 
@@ -31,7 +31,7 @@ cargo build --release --locked --features bundled --manifest-path app/Cargo.toml
 
 ## Релиз
 
-Соберите и проверьте приложение на Windows локально. Версия в `app/Cargo.toml` должна совпадать с номером в теге без префикса `v`. В GitHub Releases загрузите проверенный `F_ckCensor-Proxy.exe` и `SHA256.txt`. Для автообновления в строке после хеша SHA-256 нужны два пробела перед именем файла.
+Соберите и проверьте приложение на Windows локально. Версия в `app/Cargo.toml` должна совпадать с номером в теге без префикса `v`. В GitHub Releases загрузите проверенный `F_ckCensor-Proxy.exe`, `SHA256.txt`, `LICENSE`, `THIRD-PARTY-NOTICES` и `app/ui/fonts/OFL.txt` (под именем `IBM-Plex-Mono-OFL.txt`). Укажите в описании релиза автора Zomka и [официальный репозиторий](https://github.com/Zomka/F_ckCensor-Proxy). Для автообновления в строке после хеша SHA-256 нужны два пробела перед именем файла.
 
 Резервную сборку в GitHub Actions можно запустить вручную через **Actions → Сборка приложения для Windows → Run workflow**. Workflow `.github/workflows/release.yml` сохраняет файлы как артефакт без публикации релиза. Отправка тега сборку не запускает.
 

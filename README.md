@@ -12,7 +12,7 @@
 [![3x-ui](https://img.shields.io/badge/%D0%B8%D0%BD%D1%82%D0%B5%D0%B3%D1%80%D0%B0%D1%86%D0%B8%D1%8F-3x--ui-6f42c1)](#на-vpn-сервере-с-3x-ui)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)](#быстрый-старт)
 [![mitmproxy](https://img.shields.io/badge/mitmproxy-12-555)](https://mitmproxy.org)
-[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![License](https://img.shields.io/badge/license-Noncommercial-blue)](LICENSE)
 
 **[Скачать для Windows](https://github.com/Zomka/F_ckCensor-Proxy/releases/latest/download/F_ckCensor-Proxy.exe)** · **[Руководство для пользователей](GUIDE.md)** · [Другие платформы](#другие-платформы-программы-автора) · [Быстрый старт](#быстрый-старт) · [macOS](#запуск-на-macos) · [Расширенная информация](#расширенная-информация) · [Вместе с VPN](#вместе-с-vpn)
 
@@ -398,5 +398,11 @@ Android не проверялся. Начиная с Android 7 приложен�
 - для FLAC и OGG нужен ffmpeg или перекодирование заранее, на стороне базы. Если в базе все файлы будут MP3 без тегов или AAC в MP4, перекодирование не понадобится.
 
 ## Лицензия
+
+Новые версии F_ckCensor Proxy можно использовать, изменять и распространять для некоммерческих целей по условиям [LICENSE](LICENSE). При распространении сохраняйте текст лицензии и указывайте автора Zomka и официальный репозиторий: https://github.com/Zomka/F_ckCensor-Proxy. Для публичного сервиса укажите их на странице, доступной пользователям.
+
+Любое коммерческое использование требует предварительного письменного разрешения [Zomka](https://github.com/Zomka). Это касается и распространения в комплекте с платным VPN, и запуска прокси на сервере для работы платной услуги, включая бесплатное дополнение к ней.
+
+Уже опубликованные версии, включая [v0.2.2](https://github.com/Zomka/F_ckCensor-Proxy/blob/v0.2.2/LICENSE), доступны на условиях MIT. Материалы из S4YN3X/F_ckCensor и шрифт IBM Plex Mono сохраняют свои лицензии. См. [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES) и [OFL](app/ui/fonts/OFL.txt).
 
 Логика и идеи разметки, базы и UI взяты из [S4YN3X/F_ckCensor](https://github.com/S4YN3X/F_ckCensor) и [fcensor-data/FkCensorData](https://github.com/fcensor-data/FkCensorData).

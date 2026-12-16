@@ -2,7 +2,7 @@
 name = "fkc-proxy-app"
 version = "0.2.2"
 edition = "2021"
-license = "MIT"
+license-file = "../LICENSE"
 
 [[bin]]
 name = "F_ckCensor-Proxy"

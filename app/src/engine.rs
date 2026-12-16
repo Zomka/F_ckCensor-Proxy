@@ -95,7 +95,7 @@ impl Drop for Running {
     }
 }
 
-pub fn start<F>(port: u16, run: u64, on_line: F) -> Result<Running, String>
+pub fn start<F>(port: u16, title_marker: &str, run: u64, on_line: F) -> Result<Running, String>
 where
     F: Fn(Line) + Send + Clone + 'static,
 {
@@ -113,6 +113,7 @@ where
     std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
     let mut child = cmd
         .env("FKC_DATA_DIR", data)
+        .env("FKC_TITLE_MARKER", title_marker)
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUNBUFFERED", "1")
         .stdin(Stdio::null())
@@ -174,7 +175,7 @@ mod bundled_tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let port = std::net::TcpListener::bind(("127.0.0.1", 0))
             .unwrap().local_addr().unwrap().port();
-        let child = super::start(port, 1, move |line| {
+        let child = super::start(port, crate::DEFAULT_TITLE_MARKER, 1, move |line| {
             let _ = tx.send(line);
         })
         .expect("запуск");

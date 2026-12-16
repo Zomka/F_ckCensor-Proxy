@@ -4,10 +4,13 @@
 Удалённые альбомы и треки собираются по шаблону настоящего ответа: клиент iOS строго проверяет типы полей.
 """
 import copy
+import os
 import re
 
 FKC_HOST = "raw.githubusercontent.com"
-MARK = " (*)"
+DEFAULT_MARK = " (*)"
+custom_mark = os.environ.get("FKC_TITLE_MARKER", "").strip()
+MARK = f" {custom_mark}" if custom_mark else DEFAULT_MARK
 RKN_DISCLAIMER = "65256e7f0ec8594f3459e3fa"
 CUSTOM_BASE = 600000000000000
 CUSTOM_LIMIT = 1000000
@@ -57,7 +60,7 @@ def fkc_cover_uri(aid):
 
 def marked(title):
     title = title or "Без названия"
-    return title if title.endswith(MARK) else title + MARK
+    return title if title.endswith(MARK) else title.removesuffix(DEFAULT_MARK) + MARK
 
 
 class Meta:

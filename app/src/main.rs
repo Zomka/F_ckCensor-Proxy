@@ -18,6 +18,7 @@ use wry::{WebContext, WebView, WebViewBuilder};
 
 const REPO: &str = "https://github.com/Zomka/F_ckCensor-Proxy";
 const ORIGINAL: &str = "https://github.com/S4YN3X/F_ckCensor";
+const DEFAULT_TITLE_MARKER: &str = "(*)";
 
 enum Msg {
     Ipc(String),
@@ -31,6 +32,7 @@ enum Msg {
 
 struct Settings {
     port: u16,
+    title_marker: String,
     start_proxy: bool,
     hide_to_tray: bool,
     animations: bool,
@@ -40,6 +42,12 @@ struct Settings {
 }
 
 impl Settings {
+    fn title_marker(value: &Value) -> &str {
+        value.as_str().map(str::trim)
+            .filter(|marker| !marker.is_empty() && !marker.contains('\0'))
+            .unwrap_or(DEFAULT_TITLE_MARKER)
+    }
+
     fn load() -> Self {
         let v: Value = std::fs::read(engine::home().join("settings.json"))
             .ok()
@@ -48,6 +56,7 @@ impl Settings {
         let flag = |k: &str| v[k].as_bool().unwrap_or(true);
         Settings {
             port: v["port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p >= 1024).unwrap_or(8080),
+            title_marker: Self::title_marker(&v["titleMarker"]).to_owned(),
             start_proxy: flag("startProxy"),
             hide_to_tray: flag("hideToTray"),
             animations: flag("animations"),
@@ -57,7 +66,7 @@ impl Settings {
     }
 
     fn json(&self) -> Value {
-        json!({"port": self.port, "startProxy": self.start_proxy, "hideToTray": self.hide_to_tray,
+        json!({"port": self.port, "titleMarker": self.title_marker, "startProxy": self.start_proxy, "hideToTray": self.hide_to_tray,
                "animations": self.animations, "theme": self.theme, "autoUpdate": self.auto_update})
     }
 
@@ -117,7 +126,7 @@ impl App {
             if !self.firewall {
                 sys::add_firewall_rule(&engine::exe_path());
             }
-            engine::start(self.settings.port, self.run, move |line| {
+            engine::start(self.settings.port, &self.settings.title_marker, self.run, move |line| {
                 let _ = proxy.send_event(Msg::Engine(line));
             })
         });
@@ -222,8 +231,7 @@ fn show(window: &Window) {
 }
 
 /// Команда из окна. Возвращает true, если программу нужно закрыть.
-fn handle(app: &mut App, window: &Window, body: &str) -> bool {
-    let msg: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+fn handle(app: &mut App, window: &Window, msg: &Value) -> bool {
     let arg = &msg["arg"];
     match msg["cmd"].as_str().unwrap_or_default() {
         "toggle" => {
@@ -256,6 +264,15 @@ fn handle(app: &mut App, window: &Window, body: &str) -> bool {
                     }
                 }
                 "theme" => app.settings.theme = value.as_str().unwrap_or("system").to_string(),
+                "titleMarker" => {
+                    let marker = Settings::title_marker(value);
+                    if marker != app.settings.title_marker {
+                        app.settings.title_marker = marker.to_owned();
+                        if app.child.is_some() {
+                            app.start();
+                        }
+                    }
+                }
                 "port" => {
                     if let Some(port) = value.as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p >= 1024) {
                         if port != app.settings.port {
@@ -399,12 +416,13 @@ fn main() {
                 changed = true;
             }
             Event::UserEvent(Msg::Ipc(body)) => {
-                if body.contains("\"ready\"") {
+                let msg: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                if msg["cmd"].as_str() == Some("ready") {
                     if !hidden {
                         show(&window);
                     }
                 } else {
-                    quit = handle(&mut app, &window, &body);
+                    quit = handle(&mut app, &window, &msg);
                 }
                 changed = true;
             }

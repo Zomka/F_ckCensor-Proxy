@@ -5,15 +5,15 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 from urllib.error import HTTPError
 
 import fkc_catalog as catalog
 import fkc_proxy as proxy
 
 
-def database(tid):
-    storage = {"trackIds": [tid], "urlTemplate": "example.org/audio/%%"}
+def database(tid, template="example.org/audio/%%"):
+    storage = {"trackIds": [tid], "urlTemplate": template}
     return json.dumps({"sources": [{"tracksStorages": [storage]}]}).encode()
 
 
@@ -54,6 +54,34 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(catalog.update(self.path, "url", catalog.parse_list, current), current)
         self.assertEqual(self.path.read_bytes(), database(2))
         self.assertEqual(backup.read_bytes(), database(1))
+
+    def test_primary_catalog_migrates_existing_urls_to_s3(self):
+        old = database(1, "raw.githubusercontent.com/example/audio/%%")
+        self.path.write_bytes(old)
+        current = catalog.parse_list(old)
+        s3 = database(1, "https://s3.spb.sprinthost.ru/example/%%.mp3")
+        with patch.object(catalog, "fetch", return_value=s3) as fetch:
+            updated = catalog.update(self.path, catalog.LIST_URL, catalog.parse_list, current,
+                                     fallback_url=catalog.LIST_FALLBACK_URL)
+        fetch.assert_called_once_with(catalog.LIST_URL)
+        self.assertEqual(updated.replacements, {"1": "https://s3.spb.sprinthost.ru/example/1.mp3"})
+        self.assertEqual(self.path.read_bytes(), s3)
+
+    def test_fallback_requires_no_valid_local_catalog(self):
+        for failure in (TimeoutError(), b"{"):
+            with self.subTest(failure=failure), patch.object(
+                catalog, "fetch", side_effect=[failure, database(1), failure],
+            ) as fetch:
+                options = {"fallback_url": catalog.LIST_FALLBACK_URL}
+                with self.assertLogs("fkc_catalog", level="WARNING"):
+                    current = catalog.update(self.path, catalog.LIST_URL, catalog.parse_list, **options)
+                self.assertIn("1", current.replacements)
+                with self.assertRaises((TimeoutError, ValueError)):
+                    catalog.update(self.path, catalog.LIST_URL, catalog.parse_list, current, **options)
+                self.assertEqual(fetch.call_args_list, [
+                    call(catalog.LIST_URL), call(catalog.LIST_FALLBACK_URL), call(catalog.LIST_URL),
+                ])
+                self.assertEqual(self.path.read_bytes(), database(1))
 
     def test_rejects_malformed_block_template(self):
         for data in ({"album": {}, "artists": ["invalid"]}, {"album": {"cover": []}}):

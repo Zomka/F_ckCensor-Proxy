@@ -1,5 +1,6 @@
 """Проверка базы и шаблонов API до публикации в памяти и на диске."""
 import json
+import logging
 import os
 import tempfile
 import urllib.request
@@ -10,7 +11,9 @@ from urllib.parse import urlsplit
 import fkc_meta
 
 UA = "fkc-proxy"
-LIST_URL = "https://raw.githubusercontent.com/fcensor-data/FkCensorData/main/list_v2.json"
+LIST_URL = "https://s3.spb.sprinthost.ru/s3-1030490/list_v2.json"
+LIST_FALLBACK_URL = "https://raw.githubusercontent.com/fcensor-data/FkCensorData/refs/heads/main/list_v2.json"
+LOG = logging.getLogger(__name__)
 ALBUM_URL = "https://api.music.yandex.net/albums/6554919/with-tracks"
 BLOCK_URL = "https://api.music.yandex.net/artists/218095/blocks/artist-albums"
 DEFAULT_ALBUM = {"volumes": [[{"type": "music", "artists": [], "albums": []}]]}
@@ -156,10 +159,17 @@ def parse_list(raw):
     return Catalog(data, meta, replacements)
 
 
-def update(path, url, parse, previous=None):
+def update(path, url, parse, previous=None, *, fallback_url=None):
     """Получать, проверять и записывать в рабочем потоке. previous уже прошла проверку."""
-    raw = fetch(url)
-    value = parse(raw)
+    try:
+        raw = fetch(url)
+        value = parse(raw)
+    except Exception as error:
+        if previous is not None or not fallback_url:
+            raise
+        LOG.warning("[fkc] основной каталог недоступен (%s), загружаю резервный с GitHub", error)
+        raw = fetch(fallback_url)
+        value = parse(raw)
     if previous is not None and value.data == previous.data:
         try:
             if path.read_bytes() == raw:

@@ -182,8 +182,10 @@ class FkcProxy:
         self.print_phone_hint()
         self.report_status("cache" if current else "loading")
         # Медленный API шаблонов не задерживает загрузку базы или выдачу PAC.
+        self.refreshers.append(asyncio.create_task(self.refresh(
+            CACHE, catalog.LIST_URL, catalog.parse_list, fallback_url=catalog.LIST_FALLBACK_URL,
+        )))
         for path, url, parse in (
-            (CACHE, catalog.LIST_URL, catalog.parse_list),
             (TEMPLATE_CACHE, catalog.ALBUM_URL, catalog.parse_album),
             (BLOCK_CACHE, catalog.BLOCK_URL, catalog.parse_block),
         ):
@@ -202,11 +204,13 @@ class FkcProxy:
         self.artist_cache = set()
         ctx.log.info(f"[fkc] в базе {len(self.repl)} аудиозамен, {len(self.meta.albums)} альбомов")
 
-    async def refresh(self, path, url, parse):
+    async def refresh(self, path, url, parse, *, fallback_url=None):
         while True:
             try:
                 previous = self.current if path == CACHE else None
-                value = await asyncio.to_thread(catalog.update, path, url, parse, previous)
+                value = await asyncio.to_thread(
+                    catalog.update, path, url, parse, previous, fallback_url=fallback_url,
+                )
                 if path == TEMPLATE_CACHE:
                     self.meta.set_template(value)
                     self.template = value

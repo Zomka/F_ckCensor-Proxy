@@ -5,6 +5,7 @@
 Программа для Яндекс Музыки, которая возвращает оригинальные версии зацензуренных треков,<br>
 а удалённые треки и альбомы возвращает обратно в каталог.
 
+[![Downloads](https://img.shields.io/github/downloads/Zomka/F_ckCensor-Proxy/total?style=flat-square&color=4CAF50&label=Downloads)](https://github.com/Zomka/F_ckCensor-Proxy/releases)
 [![iPhone](https://img.shields.io/badge/iPhone-000000?logo=apple&logoColor=white)](#iphone)
 [![Windows](https://img.shields.io/badge/Windows-0078d4)](#запуск-на-windows)
 [![Linux](https://img.shields.io/badge/Linux-333333?logo=linux&logoColor=white)](#запуск-на-linux)
@@ -14,7 +15,7 @@
 [![mitmproxy](https://img.shields.io/badge/mitmproxy-12-555)](https://mitmproxy.org)
 [![License](https://img.shields.io/badge/license-Noncommercial-blue)](LICENSE)
 
-**[Скачать для Windows](https://github.com/Zomka/F_ckCensor-Proxy/releases/latest/download/F_ckCensor-Proxy.exe)** · **[Руководство для пользователей](GUIDE.md)** · [Другие платформы](#другие-платформы-программы-автора) · [Быстрый старт](#быстрый-старт) · [macOS](#запуск-на-macos) · [Расширенная информация](#расширенная-информация) · [Вместе с VPN](#вместе-с-vpn)
+**[Руководство для пользователей](GUIDE.md)** · [Другие платформы](#другие-платформы-программы-автора) · [Быстрый старт](#быстрый-старт) · [macOS](#запуск-на-macos) · [Расширенная информация](#расширенная-информация) · [Вместе с VPN](#вместе-с-vpn)
 
 </div>
 
